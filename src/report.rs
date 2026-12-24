@@ -61,7 +61,13 @@ pub fn write(report: &Report, wording: &Wording) -> String {
         .partition(|f| f.kind == Kind::Email && !f.blocks && !f.commit.is_empty());
     let (stops, warnings): (Vec<_>, Vec<_>) = others.into_iter().partition(|f| f.blocks);
 
-    if stops.is_empty() && warnings.is_empty() && emails.is_empty() {
+    if report.incomplete && stops.is_empty() && warnings.is_empty() {
+        let _ = writeln!(
+            out,
+            "LastLook COULD NOT CHECK EVERYTHING. It looked inside {}.",
+            wording.subject
+        );
+    } else if stops.is_empty() && warnings.is_empty() && emails.is_empty() {
         let _ = writeln!(out, "LastLook found nothing in {}.", wording.subject);
     } else if stops.is_empty() {
         let _ = writeln!(out, "LastLook has warnings about {}.\n", wording.subject);
@@ -115,6 +121,14 @@ fn help(out: &mut String, report: &Report, wording: &Wording, has: &dyn Fn(Kind)
     if has(Kind::Secret) {
         tips.push(
             "Secret: take it out. If it was ever shared, also replace it where it was issued.",
+        );
+    }
+    if has(Kind::Photo) {
+        tips.push("Photo: lastlook clean <photo> makes a copy without these details.");
+    }
+    if has(Kind::Document) {
+        tips.push(
+            "Document: in Office, accept or reject the changes, then use File > Info > Inspect Document.",
         );
     }
     if tips.is_empty() {

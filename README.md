@@ -1,6 +1,10 @@
 # LastLook
 
-**Checks what you are about to push for things you did not mean to share.**
+**Finds what you did not mean to share, including what a normal diff cannot show you.**
+
+A photo's location. A comment left in a Word file. Your real username inside a file Git calls "binary".
+Claude added as a co-author. LastLook checks for these before every push, and in any file you
+right-click.
 
 ```text
 PUSH STOPPED: 2 problems in 3 new commits
@@ -22,7 +26,7 @@ To fix:
 Checked: AI credit, file paths, email, secrets.
 ```
 
-It runs by itself each time you `git push`. Nothing leaves your computer.
+It runs by itself each time you `git push`. Your files are never sent anywhere.
 
 ## What it looks for
 
@@ -31,6 +35,8 @@ It runs by itself each time you `git push`. Nothing leaves your computer.
 | **AI credit** | `Co-authored-by` lines, "Generated with" footers and commits made as Claude, Copilot, Codex, Cursor and others. Saying "Fix Claude parser" is fine | Stops the push in your own repos, warns in other people's |
 | **File paths** | Home folder paths with **your real username**. Examples such as `C:\Users\alex` are ignored | Stops the push |
 | **Email** | Commits that use an address you listed as personal | Warns |
+| **Photos** | The location, in JPEG, PNG, WebP, TIFF and HEIC. Also a saved name or camera serial number | Stops for a location, warns for the rest |
+| **Word, Excel, PowerPoint** | Tracked changes, comments, hidden text, your username in a path, and locations in pictures inside. Also author names, hidden sheets or slides, and speaker notes | Stops for the first group, warns for the second |
 | **Secrets** | Keys and tokens, found by [gitleaks](https://github.com/gitleaks/gitleaks) if you have it installed | Stops the push |
 
 It looks at every new commit, so something you added and then deleted is still caught. It also reads
@@ -60,6 +66,18 @@ lastlook setup ~/code --account your-name --new-projects --yes
 If a project keeps its hooks in its own folder, as Husky does, LastLook leaves it alone and tells you
 which line to add.
 
+## Check a file before you send it
+
+```sh
+lastlook right-click
+```
+
+This adds LastLook to the right-click menu in Windows, under **Send to**. You can also run
+`lastlook file report.docx`, or give it a whole folder.
+
+`lastlook clean photo.jpg` makes a copy without the location, name and camera number. The picture keeps
+its quality and the original is not changed. It works for JPEG, PNG and WebP.
+
 ## Other commands
 
 | | |
@@ -86,15 +104,18 @@ With `require`, credits are welcome and you get a reminder when none of the new 
 - `git push --no-verify` skips it.
 - It does not see anything you write on GitHub itself, such as pull request descriptions, web edits and
   squash merges. Use `lastlook text` for descriptions.
-- In binary files it looks only for your username. Files over 10 MB are skipped. The report says so.
-- Photo locations and hidden text in Word files are planned, but not checked yet.
+- It cannot look inside PDFs, videos, older `.doc` files or files with a password. In a push it searches
+  them only for your username, and skips files over 10 MB. The report says so.
+- Secrets are not looked for inside photos and Office files.
 
 ## Similar tools
 
 - [Push Guard](https://github.com/Dragon-Lady/push-guard) also stops pushes that contain secrets or your
   real username, and it checks for dependency attacks, which LastLook does not. Its documentation says it
-  does not read UTF-16 files, and personal matches cannot be allowed. LastLook reads UTF-16 and binary
-  files, looks for your username only in folder paths, and checks AI credit and commit emails.
+  does not decode binary files or UTF-16. That is where LastLook puts its effort, along with AI credit and
+  commit emails.
+- [exif-stripper](https://github.com/stefmolin/exif-stripper) removes photo details before a commit.
+- [DocFence](https://github.com/SybilGambleyyu/docfence) checks Word files against a policy.
 - [Commit Check](https://github.com/commit-check/commit-check) can enforce rules about AI credit.
 - [gitleaks](https://github.com/gitleaks/gitleaks) finds secrets, and LastLook uses it for that.
 

@@ -3,12 +3,13 @@
 use crate::{
     config::{self, Credit, Level, Personal, Project},
     credit,
+    files::{self, Weight},
     git::{Change, Commit, Range, Repo},
     paths::{Hit, Matcher},
-    secrets,
+    photos, secrets,
 };
 use anyhow::Result;
-use std::collections::HashSet;
+use std::{collections::HashSet, fs, path::PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -16,6 +17,8 @@ pub enum Kind {
     Path,
     Email,
     Secret,
+    Photo,
+    Document,
 }
 
 pub struct Finding {
@@ -36,6 +39,8 @@ pub struct Report {
     pub notes: Vec<String>,
     pub unchecked: Vec<String>,
     pub checked: Vec<&'static str>,
+    /// Something that was asked for could not be checked.
+    pub incomplete: bool,
 }
 
 impl Report {
@@ -270,7 +275,7 @@ impl Scan<'_> {
             }
         })?;
         let blobs: Vec<_> = opaque.iter().map(|(_, _, blob)| blob.as_str()).collect();
-        let (mut binary, mut large, mut text) = (0, 0, 0);
+        let (mut binary, mut large, mut text, mut inside) = (0, 0, 0, 0);
         self.repo.blobs(&blobs, |index, content| {
             let (commit, file, _) = &opaque[index];
             let Some(content) = content else {
@@ -284,10 +289,16 @@ impl Scan<'_> {
                     add_path(&paths, commit, &place, file, line.as_bytes(), report);
                 }
             } else {
-                binary += 1;
-                add_binary(&paths, commit, file, content, report);
+                match add_hidden(&paths, commit, file, content, report) {
+                    Look::Inside => inside += 1,
+                    Look::Failed => {}
+                    Look::Outside => binary += 1,
+                }
             }
         })?;
+        if inside > 0 {
+            report.checked.push("photos and Office files");
+        }
         for (n, what, how) in [
             (binary, "binary file", "searched for your username only"),
             (large, "very large file", "over 10 MB, skipped"),
@@ -361,7 +372,7 @@ fn add_path(
 }
 
 /// Reads text that Git treats as binary, such as the UTF-16 files that Windows PowerShell writes.
-fn decode(content: &[u8]) -> Option<String> {
+pub fn decode(content: &[u8]) -> Option<String> {
     let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
         let units: Vec<_> = bytes
             .as_chunks::<2>()
@@ -377,6 +388,136 @@ fn decode(content: &[u8]) -> Option<String> {
         _ if !content.contains(&0) => Some(String::from_utf8_lossy(content).into_owned()),
         _ => None,
     }
+}
+
+enum Look {
+    Inside,
+    Failed,
+    /// Not a kind of file LastLook understands, so it was only searched as it is.
+    Outside,
+}
+
+/// Looks inside photos and documents, and searches everything else for the username.
+fn add_hidden(
+    paths: &Matcher,
+    commit: &str,
+    file: &str,
+    content: &[u8],
+    report: &mut Report,
+) -> Look {
+    let found = match files::inspect(content, paths) {
+        None => {
+            add_binary(paths, commit, file, content, report);
+            return Look::Outside;
+        }
+        Some(Err(reason)) => {
+            report.unchecked.push(format!("{file} ({reason:#})"));
+            return Look::Failed;
+        }
+        Some(Ok(found)) => found,
+    };
+    let kind = if photos::is_photo(content) {
+        Kind::Photo
+    } else {
+        Kind::Document
+    };
+    if kind == Kind::Photo {
+        add_binary(paths, commit, file, content, report);
+    }
+    report
+        .findings
+        .extend(found.into_iter().map(|hidden| Finding {
+            kind,
+            blocks: hidden.weight == Weight::Stops,
+            commit: commit.into(),
+            place: file.into(),
+            what: hidden.what.into(),
+            id: id(&[b"inside", file.as_bytes(), hidden.what.as_bytes()]),
+        }));
+    Look::Inside
+}
+
+/// Checks files that are not in Git, and everything in any folders given.
+pub fn files(given: &[PathBuf], personal: &Personal) -> Result<(usize, Report)> {
+    const MOST: u64 = 200 * 1024 * 1024;
+    let paths = Matcher::new(&config::usernames(personal))?;
+    let mut report = Report {
+        checked: vec!["file paths", "photos and Office files"],
+        ..Report::default()
+    };
+    let mut left: Vec<_> = given
+        .iter()
+        .rev()
+        .map(|file| (file.clone(), true))
+        .collect();
+    let (mut looked, mut others) = (0, 0);
+    while let Some((file, named)) = left.pop() {
+        let name = file.display().to_string();
+        let size = match fs::metadata(&file) {
+            Ok(about) if about.is_dir() => {
+                match fs::read_dir(&file) {
+                    // Links are skipped, because they can lead back to where they started.
+                    Ok(list) => left.extend(
+                        list.flatten()
+                            .filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()))
+                            .map(|e| (e.path(), false)),
+                    ),
+                    Err(error) => report.unchecked.push(format!("{name} ({error})")),
+                }
+                continue;
+            }
+            Ok(about) => about.len(),
+            Err(error) => {
+                report.unchecked.push(format!("{name} ({error})"));
+                continue;
+            }
+        };
+        if size > MOST {
+            report.unchecked.push(format!("{name} (over 200 MB)"));
+            continue;
+        }
+        let content = match fs::read(&file) {
+            Ok(content) => content,
+            Err(error) => {
+                report.unchecked.push(format!("{name} ({error})"));
+                continue;
+            }
+        };
+        let pdf = content.starts_with(b"%PDF");
+        if let Some(text) = decode(&content).filter(|_| !pdf) {
+            looked += 1;
+            for (number, line) in (1..).zip(text.lines()) {
+                add_path(
+                    &paths,
+                    "",
+                    &format!("{name} line {number}"),
+                    "",
+                    line.as_bytes(),
+                    &mut report,
+                );
+            }
+            continue;
+        }
+        match add_hidden(&paths, "", &name, &content, &mut report) {
+            Look::Inside => looked += 1,
+            Look::Failed => {}
+            Look::Outside if named => {
+                report.unchecked.push(format!(
+                    "{name} (LastLook cannot look inside this kind of file yet)"
+                ));
+            }
+            Look::Outside => others += 1,
+        }
+    }
+    report.incomplete = !report.unchecked.is_empty();
+    if others > 0 {
+        report.unchecked.push(
+            crate::report::count(others, "other file") + " (not a photo, Office file or text)",
+        );
+    }
+    // There is nowhere to save an exception for a file outside a project.
+    report.findings.iter_mut().for_each(|f| f.id.clear());
+    Ok((looked, report))
 }
 
 /// Programs and debug files often contain the folder they were built in, as plain text or UTF-16.
