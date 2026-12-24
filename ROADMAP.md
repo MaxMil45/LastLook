@@ -27,9 +27,9 @@ that mattered were hard to pick out.
       to list them all.
 - [x] **A summary for `lastlook github`.** End with one line per repo, worst first.
 - [x] **`lastlook github --secrets`.** Look for keys and tokens only.
-- [ ] **Fix a personal email.** When Git is set to publish one, `lastlook setup` offers to use the private
+- [x] **Fix a personal email.** When Git is set to publish one, `lastlook setup` offers to use the private
       address GitHub gives you instead.
-- [ ] **`lastlook doctor`.** Say what is missing: gitleaks, `gh`, settings, or projects that are not
+- [x] **`lastlook doctor`.** Say what is missing: gitleaks, `gh`, settings, or projects that are not
       covered.
 
 > [!TIP]

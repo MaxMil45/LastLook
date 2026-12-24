@@ -94,11 +94,64 @@ pub fn uninstall(repo: &Repo) -> Result<bool> {
     Ok(removed)
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Cover {
+    Full,
+    None,
+    /// The hooks are there, but LastLook has moved.
+    Broken,
+    /// The project keeps its hooks somewhere else, and LastLook is not in them.
+    OwnFolder,
+}
+
+pub fn cover(repo: &Repo) -> Result<Cover> {
+    if let Some(folder) = repo.ask(&["config", "--get", "--type=path", "core.hooksPath"]) {
+        let folder = repo.top()?.join(folder);
+        let called = |name: &str| {
+            fs::read(folder.join(name)).is_ok_and(|text| {
+                String::from_utf8_lossy(&text).lines().any(|l| {
+                    !l.trim_start().starts_with('#') && l.contains(&format!("hook {name}"))
+                })
+            })
+        };
+        let all = NAMES.iter().all(|name| called(name));
+        return Ok(if all { Cover::Full } else { Cover::OwnFolder });
+    }
+    let folder = repo.hooks()?;
+    if !NAMES.iter().all(|name| is_ours(&folder.join(name))) {
+        return Ok(Cover::None);
+    }
+    let works = |name: &&str| {
+        let text = fs::read_to_string(folder.join(name)).unwrap_or_default();
+        text.lines()
+            .find_map(|l| l.strip_prefix("lastlook='")?.strip_suffix('\''))
+            .is_some_and(|exe| Path::new(&exe.replace(r"'\''", "'")).is_file())
+    };
+    Ok(if NAMES.iter().all(works) {
+        Cover::Full
+    } else {
+        Cover::Broken
+    })
+}
+
+fn template(folder: &Path) -> (PathBuf, String) {
+    let template = folder.join("template");
+    let wanted = template.to_string_lossy().replace('\\', "/");
+    (template, wanted)
+}
+
+pub fn template_is_ours(folder: &Path) -> bool {
+    let (template, wanted) = template(folder);
+    Repo::at(".").ask(&["config", "--global", "--get", "init.templateDir"]) == Some(wanted)
+        && NAMES
+            .iter()
+            .all(|name| is_ours(&template.join("hooks").join(name)))
+}
+
 /// Makes `git init` and `git clone` add the hooks to every new project.
 pub fn install_template(folder: &Path) -> Result<()> {
     let anywhere = Repo::at(folder);
-    let template = folder.join("template");
-    let wanted = template.to_string_lossy().replace('\\', "/");
+    let (template, wanted) = template(folder);
     if let Some(current) = anywhere.ask(&["config", "--global", "--get", "init.templateDir"])
         && current != wanted
     {
