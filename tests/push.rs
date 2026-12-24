@@ -513,3 +513,45 @@ fn a_pdf_made_only_of_plain_characters_is_read_whole() {
         "it is not damaged"
     );
 }
+
+#[test]
+fn what_is_already_on_github_is_checked() {
+    let w = World::new("accounts = [\"zofia\"]");
+    let remote = w.root.path().join("remote.git").display().to_string();
+    let real = format!("url.{}.insteadOf", remote.replace('\\', "/"));
+    w.git(&["config", "--global", &real, "https://github.com/zofia/work"]);
+    // Added once and deleted later, on a pull request whose branch is gone.
+    w.git(&["switch", "-qc", "idea"]);
+    w.commit("a.txt", r"C:\Users\zofia\dev", "add");
+    let added = w.git(&["rev-parse", "--short=8", "HEAD"]);
+    w.commit("a.txt", "nothing", "delete");
+    let pull = "HEAD:refs/pull/1/head";
+    w.git(&["push", "-q", "--no-verify", "origin", pull]);
+
+    let (ok, text) = w.lastlook(&["github", "zofia/work"]);
+    assert!(!ok && text.contains(added.trim()), "{text}");
+    assert!(text.contains("1 problem in 1 repo"), "{text}");
+    let id = text.split("id ").nth(1).unwrap();
+    let id = id.split_whitespace().next().unwrap();
+
+    // The project's own list of false alarms counts, as it does in a push.
+    w.git(&["switch", "-q", "main"]);
+    assert!(w.lastlook(&["allow", id, "--reason", "example"]).0);
+    w.git(&["commit", "-qam", "allow"]);
+    w.git(&["push", "-q", "origin", "main"]);
+    let (_, text) = w.lastlook(&["github", "zofia/work"]);
+    assert!(text.contains("0 problems in 1 repo"), "{text}");
+}
+
+#[test]
+fn a_repo_that_cannot_be_copied_is_not_reported_as_fine() {
+    let w = World::new("");
+    let real = "url./nowhere/at/all.insteadOf";
+    w.git(&["config", "--global", real, "https://github.com/zofia/gone"]);
+    let (ok, text) = w.lastlook(&["github", "zofia/gone"]);
+    assert!(
+        !ok && text.contains("NOT fully checked: zofia/gone"),
+        "{text}"
+    );
+    assert!(!w.lastlook(&["github", "--", "--help"]).0);
+}
