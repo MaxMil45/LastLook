@@ -1,0 +1,438 @@
+//! Runs the checks over a range of commits.
+
+use crate::{
+    config::{self, Credit, Level, Personal, Project},
+    credit,
+    git::{Change, Commit, Range, Repo},
+    paths::{Hit, Matcher},
+    secrets,
+};
+use anyhow::Result;
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Credit,
+    Path,
+    Email,
+    Secret,
+}
+
+pub struct Finding {
+    pub kind: Kind,
+    pub blocks: bool,
+    /// Empty for text that is not a commit.
+    pub commit: String,
+    pub place: String,
+    pub what: String,
+    /// Stays the same when a commit is rewritten, except for credits, which belong to one commit.
+    pub id: String,
+}
+
+#[derive(Default)]
+pub struct Report {
+    pub commits: usize,
+    pub findings: Vec<Finding>,
+    pub notes: Vec<String>,
+    pub unchecked: Vec<String>,
+    pub checked: Vec<&'static str>,
+}
+
+impl Report {
+    pub fn blocks(&self) -> bool {
+        self.findings.iter().any(|f| f.blocks)
+    }
+}
+
+/// How this project wants AI help to be handled, and whether breaking that stops a push.
+pub struct Policy {
+    pub credit: Credit,
+    pub strict: bool,
+}
+
+/// A project's own rule always wins. Without one, someone else's repo only gets warnings.
+pub fn policy(personal: &Personal, project: &Project, url: Option<&str>) -> Policy {
+    match project.ai_credit {
+        Some(credit) => Policy {
+            credit,
+            strict: true,
+        },
+        None => Policy {
+            credit: personal.ai_credit,
+            strict: url.is_none_or(|url| {
+                account(url)
+                    .is_some_and(|a| personal.accounts.iter().any(|m| m.eq_ignore_ascii_case(a)))
+            }),
+        },
+    }
+}
+
+/// The account in a remote address such as `https://github.com/account/repo`.
+fn account(url: &str) -> Option<&str> {
+    let path = match url.split_once("://") {
+        Some((_, rest)) => rest.split_once('/')?.1,
+        None => url.split_once(':')?.1,
+    };
+    path.split_once('/')
+        .map(|(account, _)| account)
+        .filter(|a| !a.is_empty())
+}
+
+fn id(parts: &[&[u8]]) -> String {
+    // FNV-1a. Only has to tell findings apart, not keep anything secret.
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in parts.iter().flat_map(|p| p.iter().chain(&[0])) {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+pub struct Scan<'a> {
+    pub repo: &'a Repo,
+    pub personal: &'a Personal,
+    pub project: &'a Project,
+    pub url: Option<&'a str>,
+    /// The remote being pushed to. `None` when nothing is being pushed.
+    pub remote: Option<&'a str>,
+}
+
+impl Scan<'_> {
+    pub fn run(&self, range: &Range) -> Result<Report> {
+        let commits = self.repo.commits(range)?;
+        let mut report = Report {
+            commits: commits.len(),
+            ..Report::default()
+        };
+        report.checked.extend(["AI credit", "file paths", "email"]);
+        if !commits.is_empty() {
+            let top = self.repo.top()?;
+            let shas: Vec<_> = commits.iter().map(|c| c.sha.as_str()).collect();
+            // gitleaks is the slowest part, so it runs alongside the rest.
+            std::thread::scope(|scope| {
+                let leaks = scope.spawn(|| secrets::find(&top, &shas));
+                self.messages(&commits, range, &mut report)?;
+                self.lines(range, &mut report)?;
+                let leaks = leaks
+                    .join()
+                    .unwrap_or_else(|_| Err("the check crashed".into()));
+                add_secrets(leaks, &mut report);
+                anyhow::Ok(())
+            })?;
+        }
+        self.tags(range, &mut report)?;
+        let allowed: HashSet<_> = self.project.allow.iter().map(|a| a.id.as_str()).collect();
+        report.findings.retain(|f| !allowed.contains(f.id.as_str()));
+        Ok(report)
+    }
+
+    fn tags(&self, range: &Range, report: &mut Report) -> Result<()> {
+        for sha in &range.from {
+            let Some((name, tagger, message)) = self.repo.tag(sha) else {
+                continue;
+            };
+            let policy = policy(self.personal, self.project, self.url);
+            let found = text(&message, &policy, self.personal)?.findings;
+            report.findings.extend(found.into_iter().map(|f| Finding {
+                place: format!("in tag {name}, {}", f.place),
+                id: id(&[
+                    b"tag",
+                    name.as_bytes(),
+                    f.what.as_bytes(),
+                    f.place.as_bytes(),
+                ]),
+                ..f
+            }));
+            let mine = self.personal.emails.iter();
+            if self.personal.email != Level::Off
+                && mine
+                    .map(|m| m.to_lowercase())
+                    .any(|m| tagger.to_lowercase().contains(&format!("<{m}>")))
+            {
+                report.findings.push(Finding {
+                    kind: Kind::Email,
+
+                    blocks: self.personal.email == Level::Block,
+                    commit: String::new(),
+                    place: format!("in tag {name}"),
+                    what: "Your personal email".into(),
+                    id: id(&[b"email", name.as_bytes()]),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn messages(&self, commits: &[Commit], range: &Range, report: &mut Report) -> Result<()> {
+        let policy = policy(self.personal, self.project, self.url);
+        let paths = Matcher::new(&config::usernames(self.personal))?;
+        let mut credited = false;
+        for commit in commits {
+            let people = [&commit.author, &commit.committer];
+            let tool = people
+                .iter()
+                .find_map(|(name, email)| {
+                    credit::identity(name, email).map(|t| (t, "as the author"))
+                })
+                .or_else(|| {
+                    commit
+                        .message
+                        .lines()
+                        .find_map(credit::in_line)
+                        .map(|t| (t, "in the message"))
+                });
+            credited |= tool.is_some();
+            if let (Some((tool, place)), Credit::Forbid) = (tool, policy.credit) {
+                report.findings.push(Finding {
+                    kind: Kind::Credit,
+                    blocks: policy.strict,
+                    commit: commit.sha.clone(),
+                    place: place.into(),
+                    what: format!("{tool} is credited"),
+                    id: id(&[b"credit", commit.sha.as_bytes()]),
+                });
+            }
+            for line in commit.message.lines() {
+                add_path(
+                    &paths,
+                    &commit.sha,
+                    "in the message",
+                    "",
+                    line.as_bytes(),
+                    report,
+                );
+            }
+            let mine = |email: &str| {
+                self.personal
+                    .emails
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(email))
+            };
+            if self.personal.email != Level::Off && people.iter().any(|(_, email)| mine(email)) {
+                report.findings.push(Finding {
+                    kind: Kind::Email,
+                    blocks: self.personal.email == Level::Block,
+                    commit: commit.sha.clone(),
+                    place: String::new(),
+                    what: "Your personal email".into(),
+                    id: id(&[b"email", commit.sha.as_bytes()]),
+                });
+            }
+        }
+        if policy.credit == Credit::Require && !credited {
+            report.notes.push(
+                "This project asks for AI help to be credited, and none of these commits has a credit. \
+                 If you used AI, add one."
+                    .into(),
+            );
+        }
+        self.soften_already_shared(range, report)
+    }
+
+    /// Commits that are already on another remote, such as a fork's original, are not yours to fix.
+    fn soften_already_shared(&self, range: &Range, report: &mut Report) -> Result<()> {
+        let about_commit = |f: &Finding| f.blocks && matches!(f.kind, Kind::Credit | Kind::Email);
+        let Some(remote) = self
+            .remote
+            .filter(|_| report.findings.iter().any(about_commit))
+        else {
+            return Ok(());
+        };
+        let mut wider = range.clone();
+        wider.without.extend(self.repo.other_remote_tips(remote)?);
+        let unshared = self.repo.shas(&wider)?;
+        for finding in report.findings.iter_mut().filter(|f| about_commit(f)) {
+            finding.blocks = unshared.contains(&finding.commit);
+        }
+        Ok(())
+    }
+
+    fn lines(&self, range: &Range, report: &mut Report) -> Result<()> {
+        let paths = Matcher::new(&config::usernames(self.personal))?;
+        let mut opaque = vec![];
+        self.repo.changes(range, |change| match change {
+            Change::Added {
+                commit,
+                file,
+                line,
+                text,
+            } => {
+                add_path(
+                    &paths,
+                    commit,
+                    &format!("{file} line {line}"),
+                    file,
+                    text,
+                    report,
+                );
+            }
+            Change::Opaque { commit, file, blob } => {
+                opaque.push((commit.to_string(), file.to_string(), blob.to_string()));
+            }
+        })?;
+        let blobs: Vec<_> = opaque.iter().map(|(_, _, blob)| blob.as_str()).collect();
+        let (mut binary, mut large, mut text) = (0, 0, 0);
+        self.repo.blobs(&blobs, |index, content| {
+            let (commit, file, _) = &opaque[index];
+            let Some(content) = content else {
+                large += 1;
+                return;
+            };
+            if let Some(readable) = decode(content) {
+                text += 1;
+                for (number, line) in (1..).zip(readable.lines()) {
+                    let place = format!("{file} line {number}");
+                    add_path(&paths, commit, &place, file, line.as_bytes(), report);
+                }
+            } else {
+                binary += 1;
+                add_binary(&paths, commit, file, content, report);
+            }
+        })?;
+        for (n, what, how) in [
+            (binary, "binary file", "searched for your username only"),
+            (large, "very large file", "over 10 MB, skipped"),
+            (
+                text,
+                "UTF-16 or marked-as-binary text file",
+                "not checked for secrets",
+            ),
+        ] {
+            if n > 0 {
+                report
+                    .unchecked
+                    .push(format!("{} ({how})", crate::report::count(n, what)));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn add_secrets(leaks: Result<Vec<secrets::Leak>, String>, report: &mut Report) {
+    match leaks {
+        Ok(leaks) => {
+            report.checked.push("secrets");
+            // One line can hold several, and one entry for the line is enough.
+            let mut seen = HashSet::new();
+            for leak in leaks {
+                let line = leak.start_line.to_string();
+                let id = id(&[
+                    b"secret",
+                    leak.rule.as_bytes(),
+                    leak.file.as_bytes(),
+                    line.as_bytes(),
+                ]);
+                if seen.insert((id.clone(), leak.commit.clone())) {
+                    report.findings.push(Finding {
+                        kind: Kind::Secret,
+                        blocks: true,
+                        id,
+                        place: format!("{} line {line}", leak.file),
+                        what: format!("Possible secret ({})", leak.rule),
+                        commit: leak.commit,
+                    });
+                }
+            }
+        }
+        Err(reason) => report.unchecked.push(format!("secrets ({reason})")),
+    }
+}
+
+fn add_path(
+    paths: &Matcher,
+    commit: &str,
+    place: &str,
+    file: &str,
+    text: &[u8],
+    report: &mut Report,
+) {
+    if let Some(hit) = paths.find(text) {
+        report.findings.push(Finding {
+            kind: Kind::Path,
+            blocks: hit == Hit::Sure,
+            commit: commit.into(),
+            place: place.into(),
+            what: match hit {
+                Hit::Sure => "Your username in a path".into(),
+                Hit::Unsure => "Maybe your username in a path".into(),
+            },
+            id: id(&[b"path", file.as_bytes(), text.trim_ascii()]),
+        });
+    }
+}
+
+/// Reads text that Git treats as binary, such as the UTF-16 files that Windows PowerShell writes.
+fn decode(content: &[u8]) -> Option<String> {
+    let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<_> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| unit(*pair))
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    match content {
+        [0xff, 0xfe, rest @ ..] => Some(utf16(rest, u16::from_le_bytes)),
+        [0xfe, 0xff, rest @ ..] => Some(utf16(rest, u16::from_be_bytes)),
+        _ if !content.contains(&0) => Some(String::from_utf8_lossy(content).into_owned()),
+        _ => None,
+    }
+}
+
+/// Programs and debug files often contain the folder they were built in, as plain text or UTF-16.
+fn add_binary(paths: &Matcher, commit: &str, file: &str, content: &[u8], report: &mut Report) {
+    let narrow: Vec<u8> = content.iter().copied().filter(|b| *b != 0).collect();
+    let place = format!("inside {file}");
+    let found = report.findings.len();
+    add_path(paths, commit, &place, file, content, report);
+    if report.findings.len() == found {
+        add_path(paths, commit, &place, file, &narrow, report);
+    }
+    // The whole file is not a useful fingerprint, because every rebuild changes it.
+    if let Some(finding) = report.findings.get_mut(found) {
+        finding.id = id(&[b"path", file.as_bytes()]);
+    }
+}
+
+/// Checks loose text, such as a pull request description or a message about to be committed.
+pub fn text(text: &str, policy: &Policy, personal: &Personal) -> Result<Report> {
+    let paths = Matcher::new(&config::usernames(personal))?;
+    let mut report = Report {
+        checked: vec!["AI credit", "file paths"],
+        ..Report::default()
+    };
+    for (number, line) in (1..).zip(text.lines()) {
+        let place = format!("line {number}");
+        if let (Some(tool), Credit::Forbid) = (credit::in_line(line), policy.credit) {
+            report.findings.push(Finding {
+                kind: Kind::Credit,
+                blocks: policy.strict,
+                commit: String::new(),
+                place: place.clone(),
+                what: format!("{tool} is credited"),
+                id: String::new(),
+            });
+        }
+        add_path(&paths, "", &place, "", line.as_bytes(), &mut report);
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::account;
+
+    #[test]
+    fn reads_the_account_from_remote_addresses() {
+        for url in [
+            "https://github.com/sam/repo.git",
+            "https://token@github.com/sam/repo",
+            "git@github.com:sam/repo.git",
+            "ssh://git@github.com:22/sam/repo.git",
+        ] {
+            assert_eq!(account(url), Some("sam"), "{url}");
+        }
+        assert_eq!(account("C:/code/repo"), None);
+        assert_eq!(account("../repo"), None);
+    }
+}

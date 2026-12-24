@@ -1,0 +1,457 @@
+//! Real pushes between real repos in temporary folders.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+use tempfile::TempDir;
+
+struct World {
+    root: TempDir,
+    repo: PathBuf,
+}
+
+const CREDIT: &str = "Co-authored-by: Claude <noreply@anthropic.com>";
+
+impl World {
+    /// A project with LastLook installed, whose remote is a folder named like a GitHub address.
+    fn new(settings: &str) -> Self {
+        let root = TempDir::new().unwrap();
+        fs::create_dir(root.path().join("home")).unwrap();
+        fs::write(root.path().join("home/config.toml"), settings).unwrap();
+        fs::write(root.path().join("gitconfig"), "[user]\nname = Zofia\nemail = zofia@example.com\n[init]\ndefaultBranch = main\n[commit]\ngpgsign = false\n").unwrap();
+        let world = Self {
+            repo: root.path().join("work"),
+            root,
+        };
+        world.git_in(world.root.path(), &["init", "-q", "--bare", "remote.git"]);
+        world.git_in(world.root.path(), &["init", "-q", "work"]);
+        world.git(&["remote", "add", "origin", "https://github.com/zofia/work"]);
+        let real = format!(
+            "url.{}.insteadOf",
+            world.root.path().join("remote.git").display()
+        );
+        world.git(&[
+            "config",
+            &real.replace('\\', "/"),
+            "https://github.com/zofia/work",
+        ]);
+        // Git tells hooks the rewritten address, so mark this project as Zofia's own instead.
+        world.write(".lastlook.toml", "ai_credit = \"forbid\"\n");
+        world.git(&["add", "."]);
+        world.git(&["commit", "-qm", "start"]);
+        world.git(&["push", "-q", "-u", "origin", "main"]);
+        assert!(world.lastlook(&["install"]).0);
+        world
+    }
+
+    fn command(&self, program: &str, dir: &Path) -> Command {
+        let mut command = Command::new(program);
+        let gitleaks = std::env::var("LASTLOOK_TEST_GITLEAKS").unwrap_or_default();
+        let path = std::env::var("PATH").unwrap();
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        command
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", self.root.path().join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("LASTLOOK_HOME", self.root.path().join("home"))
+            .env("USERNAME", "zofia")
+            .env("USER", "zofia")
+            .env("LOGNAME", "zofia")
+            .env("PATH", format!("{gitleaks}{sep}{path}"));
+        command
+    }
+
+    fn try_in(&self, program: &str, dir: &Path, args: &[&str]) -> (bool, String) {
+        let out = self.command(program, dir).args(args).output().unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    }
+
+    fn git_in(&self, dir: &Path, args: &[&str]) -> String {
+        let (ok, text) = self.try_in("git", dir, args);
+        assert!(ok, "git {args:?}: {text}");
+        text
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        self.git_in(&self.repo, args)
+    }
+
+    fn lastlook(&self, args: &[&str]) -> (bool, String) {
+        self.try_in(env!("CARGO_BIN_EXE_lastlook"), &self.repo, args)
+    }
+
+    fn write(&self, name: &str, text: impl AsRef<[u8]>) {
+        fs::write(self.repo.join(name), text).unwrap();
+    }
+
+    /// Commits without the commit-msg check, so the push has to catch it.
+    fn commit(&self, name: &str, text: impl AsRef<[u8]>, message: &str) {
+        self.write(name, text);
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "--no-verify", "-m", message]);
+    }
+
+    fn push(&self) -> (bool, String) {
+        self.try_in("git", &self.repo, &["push", "origin", "HEAD"])
+    }
+
+    fn refused(&self, expected: &str) -> String {
+        let (ok, text) = self.push();
+        assert!(!ok, "should have been stopped: {text}");
+        assert!(
+            text.contains("PUSH STOPPED") && text.contains(expected),
+            "{text}"
+        );
+        text
+    }
+
+    fn accepted(&self) -> String {
+        let (ok, text) = self.push();
+        assert!(ok, "should have been pushed: {text}");
+        text
+    }
+}
+
+#[test]
+fn an_ordinary_push_goes_through() {
+    let w = World::new("");
+    w.commit(
+        "a.txt",
+        "see C:\\Users\\alex\\dev and C:\\Users\\me\n",
+        "Fix Claude parser",
+    );
+    let text = w.accepted();
+    assert!(text.contains("found nothing in 1 new commit."), "{text}");
+    assert!(!text.to_lowercase().contains("safe"));
+}
+
+#[test]
+fn a_credit_stops_the_commit_and_the_push() {
+    let w = World::new("");
+    w.write("a.txt", "a");
+    w.git(&["add", "-A"]);
+    let (ok, text) = w.try_in("git", &w.repo, &["commit", "-m", "add a", "-m", CREDIT]);
+    assert!(!ok && text.contains("COMMIT STOPPED"), "{text}");
+    w.commit("a.txt", "a", &format!("add a\n\n{CREDIT}"));
+    w.refused("Claude is credited");
+}
+
+#[test]
+fn project_rules_decide_about_credit() {
+    let w = World::new("");
+    w.commit(
+        ".lastlook.toml",
+        "ai_credit = \"require\"\n",
+        &format!("a\n\n{CREDIT}"),
+    );
+    w.accepted();
+    w.commit("b.txt", "b", "no credit");
+    let text = w.accepted();
+    assert!(text.contains("asks for AI help to be credited"), "{text}");
+}
+
+#[test]
+fn someone_elses_repo_only_gets_a_warning() {
+    let w = World::new("accounts = [\"zofia\"]\n");
+    w.commit(".lastlook.toml", "", &format!("a\n\n{CREDIT}"));
+    let text = w.accepted();
+    assert!(
+        text.contains("Warnings:") && text.contains("Claude is credited"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_path_stops_the_push_even_when_a_later_commit_removes_it() {
+    let w = World::new("");
+    w.commit("a.txt", "ok\nC:\\Users\\zofia\\dev\n", "a");
+    w.commit("a.txt", "ok\n", "b");
+    let text = w.refused("a.txt line 2");
+    assert!(
+        !text.contains("Users\\zofia"),
+        "must not repeat the path: {text}"
+    );
+}
+
+#[test]
+fn an_allowed_line_goes_through_and_others_do_not() {
+    let w = World::new("");
+    w.commit("a.txt", "C:\\Users\\zofia\\dev\n", "a");
+    let text = w.refused("a.txt line 1");
+    let id = text
+        .split("id ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert!(w.lastlook(&["allow", id, "--reason", "made \"up\" name"]).0);
+    w.accepted();
+    w.commit("b.txt", "C:\\Users\\zofia\\other\n", "b");
+    w.refused("b.txt line 1");
+}
+
+#[test]
+fn personal_email_warns_or_blocks() {
+    let w = World::new("emails = [\"Zofia@example.com\"]\n");
+    w.commit("a.txt", "a", "a");
+    let text = w.accepted();
+    assert!(text.contains("1 commit uses your personal email"), "{text}");
+    assert!(!text.contains("zofia@example.com"));
+    let w = World::new("emails = [\"zofia@example.com\"]\nemail = \"block\"\n");
+    w.commit("a.txt", "a", "a");
+    w.refused("personal email");
+}
+
+#[test]
+fn only_new_commits_are_checked() {
+    let w = World::new("");
+    w.commit("old.txt", "C:\\Users\\zofia\n", "old");
+    w.git(&["push", "-q", "--no-verify", "origin", "main"]);
+    w.git(&["switch", "-qc", "new-branch"]);
+    w.commit("new.txt", "fine", "new");
+    assert!(w.accepted().contains("1 new commit."));
+    let (ok, text) = w.lastlook(&["check", "--all"]);
+    assert!(!ok && text.contains("old.txt line 1"), "{text}");
+}
+
+#[test]
+fn renaming_a_file_does_not_blame_its_old_lines() {
+    let w = World::new("");
+    w.commit("old.txt", "one\ntwo\nC:\\Users\\zofia\nfour\nfive\n", "old");
+    w.git(&["push", "-q", "--no-verify", "origin", "main"]);
+    w.git(&["mv", "old.txt", "new.txt"]);
+    w.git(&["commit", "-qm", "rename"]);
+    w.accepted();
+}
+
+#[test]
+fn merges_are_checked_for_lines_only_they_add() {
+    let w = World::new("");
+    w.git(&["switch", "-qc", "side"]);
+    w.commit("side.txt", "side\n", "side");
+    w.git(&["switch", "-q", "main"]);
+    w.commit("main.txt", "main\n", "main");
+    w.git(&["merge", "-q", "--no-commit", "--no-ff", "side"]);
+    w.write("side.txt", "side\n/home/zofia/x\n");
+    w.write("main.txt", "main\n/home/zofia/y\n");
+    w.git(&["add", "-A"]);
+    w.git(&["commit", "-q", "--no-verify", "-m", "merge"]);
+    // --cc hides files that match one side, so these differ from both only if a merge changed them.
+    let (_, text) = w.push();
+    assert!(text.contains("PUSH STOPPED"), "{text}");
+}
+
+#[test]
+fn tags_deletions_and_unfetched_remote_commits() {
+    let w = World::new("");
+    w.commit("a.txt", "a", "a");
+    w.accepted();
+    w.git(&["tag", "-a", "v1", "-m", &format!("v1\n\n{CREDIT}")]);
+    let (ok, text) = w.try_in("git", &w.repo, &["push", "origin", "v1"]);
+    assert!(!ok && text.contains("in tag v1"), "{text}");
+    w.git(&["tag", "-f", "-a", "v1", "-m", "v1"]);
+    w.git(&["push", "origin", "v1"]);
+    w.git(&["push", "origin", "--delete", "v1"]);
+
+    // Someone else pushes, and we overwrite it without fetching.
+    let other = w.root.path().join("other");
+    w.git_in(w.root.path(), &["clone", "-q", "remote.git", "other"]);
+    fs::write(other.join("theirs.txt"), "x").unwrap();
+    w.git_in(&other, &["add", "-A"]);
+    w.git_in(&other, &["commit", "-qm", "theirs"]);
+    w.git_in(&other, &["push", "-q", "origin", "main"]);
+    w.commit("b.txt", "b", "b");
+    w.git(&["push", "--force", "origin", "main"]);
+}
+
+#[test]
+fn awkward_files_do_not_break_it() {
+    let w = World::new("");
+    w.write("empty.txt", "");
+    w.write("binary.bin", [0u8, 159, 146, 150, 0]);
+    w.write("latin1.txt", b"caf\xe9 C:\\Users\\alex\n".as_slice());
+    w.write(
+        "tricky.txt",
+        "@@ -1 +1 @@\n+++ b/fake\n\u{1}abc\n\\ No newline",
+    );
+    w.write("zażółć name.txt", "/home/zofia/x");
+    w.git(&["add", "-A"]);
+    w.git(&["commit", "-qm", "awkward"]);
+    let text = w.refused("zażółć name.txt line 1");
+    assert!(
+        text.contains("1 problem in") && text.contains("1 binary file ("),
+        "{text}"
+    );
+}
+
+#[test]
+fn unusual_git_settings_do_not_hide_anything() {
+    let w = World::new("");
+    for (key, value) in [
+        ("diff.noprefix", "true"),
+        ("diff.mnemonicPrefix", "true"),
+        ("color.ui", "always"),
+        ("log.showRoot", "false"),
+        ("diff.context", "9"),
+        ("log.diffMerges", "off"),
+        ("diff.renames", "false"),
+    ] {
+        w.git(&["config", key, value]);
+    }
+    w.commit("a.txt", "ok\n/home/zofia/x\n", "a");
+    w.refused("a.txt line 2");
+}
+
+#[test]
+fn earlier_hooks_still_run_with_the_same_input() {
+    let w = World::new("");
+    assert!(w.lastlook(&["uninstall"]).0);
+    let hooks = w.repo.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    for (name, body) in [
+        ("pre-push", "echo EARLIER $1 $(wc -l)"),
+        ("pre-commit", "echo PRECOMMIT"),
+    ] {
+        fs::write(hooks.join(name), format!("#!/bin/sh\n{body} >&2\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(hooks.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    assert!(w.lastlook(&["install"]).0 && w.lastlook(&["install"]).0);
+    w.write("a.txt", "a");
+    w.git(&["add", "-A"]);
+    assert!(w.git(&["commit", "-m", "a"]).contains("PRECOMMIT"));
+    let text = w.accepted();
+    assert!(
+        text.contains("EARLIER origin 1") && text.contains("LastLook found nothing"),
+        "{text}"
+    );
+    assert!(w.lastlook(&["uninstall"]).0);
+    assert!(
+        fs::read_to_string(hooks.join("pre-push"))
+            .unwrap()
+            .contains("EARLIER")
+    );
+}
+
+#[test]
+fn worktrees_and_new_clones_are_covered() {
+    let w = World::new("");
+    let tree = w.root.path().join("tree");
+    w.git(&[
+        "worktree",
+        "add",
+        "-q",
+        tree.to_str().unwrap(),
+        "-b",
+        "tree",
+    ]);
+    fs::write(tree.join("a.txt"), "/home/zofia/x").unwrap();
+    w.git_in(&tree, &["add", "-A"]);
+    w.git_in(&tree, &["commit", "-qm", "a"]);
+    assert!(!w.try_in("git", &tree, &["push", "origin", "tree"]).0);
+
+    let root = w.root.path().to_str().unwrap();
+    let (ok, text) = w.lastlook(&["setup", root, "--new-projects"]);
+    assert!(ok && text.contains("Nothing has changed"), "{text}");
+    let (ok, text) = w.lastlook(&["setup", root, "--new-projects", "--yes"]);
+    assert!(ok, "{text}");
+    w.git_in(w.root.path(), &["clone", "-q", "remote.git", "clone"]);
+    assert!(w.root.path().join("clone/.git/hooks/pre-push").exists());
+}
+
+#[test]
+fn mistakes_in_settings_stop_the_push() {
+    let w = World::new("");
+    w.commit(".lastlook.toml", "ai_credits = \"allow\"\n", "typo");
+    let (ok, text) = w.push();
+    assert!(!ok && text.contains("could not finish"), "{text}");
+}
+
+#[test]
+fn text_is_checked() {
+    let w = World::new("");
+    w.write(
+        "pr.md",
+        "Adds a thing.\n\nGenerated with [Claude Code](https://claude.com/claude-code)\n",
+    );
+    let (ok, text) = w.lastlook(&["text", "pr.md"]);
+    assert!(!ok && text.contains("line 3"), "{text}");
+}
+
+#[test]
+fn secrets_are_found_or_reported_as_not_checked() {
+    let w = World::new("");
+    // Put together here so that this file does not itself look like a leak.
+    let key = ["ghp", "_", "x7Kq2mVb9RtLw4ZnYc6HdJf8SgPa3QeUo5Ti"].concat();
+    w.commit("a.txt", format!("token = \"{key}\"\n"), "a");
+    let (ok, text) = w.push();
+    if text.contains("NOT checked: secrets") {
+        assert!(ok);
+        assert!(std::env::var("LASTLOOK_TEST_GITLEAKS").is_err(), "{text}");
+    } else {
+        assert!(
+            !ok && text.contains("Possible secret") && !text.contains(&key),
+            "{text}"
+        );
+    }
+}
+
+/// Windows PowerShell writes UTF-16, which Git shows only as "Binary files differ".
+#[test]
+fn utf16_and_binary_files_are_read_too() {
+    let w = World::new("");
+    let text = "\u{feff}one\r\nC:\\Users\\zofia\\dev\r\n";
+    let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    w.commit("notes.md", &bytes, "notes");
+    w.refused("notes.md line 2");
+
+    let w = World::new("");
+    w.commit(
+        "tool.exe",
+        b"MZ\0\x90C:\\Users\\zofia\\dev\\tool.pdb\0\0".as_slice(),
+        "tool",
+    );
+    w.refused("inside tool.exe");
+
+    let w = World::new("");
+    w.write(".gitattributes", "*.lock -diff\n");
+    w.commit("a.lock", "one\n/home/zofia/x\n", "lock");
+    w.refused("a.lock line 2");
+    w.git(&["rm", "-q", "a.lock"]);
+    w.git(&["commit", "-q", "--amend", "--no-verify", "-m", "none"]);
+    w.accepted();
+}
+
+#[test]
+fn very_large_files_are_reported_as_skipped() {
+    let w = World::new("");
+    w.commit("big.txt", "0123456789abcdef\n".repeat(700_000), "big");
+    assert!(w.accepted().contains("1 very large file"));
+}
+
+#[test]
+fn credits_that_are_already_published_still_count_when_checking_everything() {
+    let w = World::new("");
+    w.commit("a.txt", "a", &format!("a\n\n{CREDIT}"));
+    w.git(&["push", "-q", "--no-verify", "origin", "main"]);
+    let (ok, text) = w.lastlook(&["check", "--all"]);
+    assert!(!ok && text.contains("FOUND: 1 problem"), "{text}");
+}
+
+#[test]
+fn commits_from_another_remote_only_get_a_warning() {
+    let w = World::new("");
+    w.commit("a.txt", "a", &format!("a\n\n{CREDIT}"));
+    w.git(&["update-ref", "refs/remotes/upstream/main", "HEAD"]);
+    assert!(w.accepted().contains("Warnings:"));
+}

@@ -1,0 +1,368 @@
+mod config;
+mod credit;
+mod git;
+mod hooks;
+mod paths;
+mod report;
+mod scan;
+mod secrets;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use git::{Range, Repo};
+use report::Wording;
+use std::{fs, io::Read, path::PathBuf, process::ExitCode};
+
+/// Checks what you are about to push for things you did not mean to share.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Task,
+}
+
+#[derive(Subcommand)]
+enum Task {
+    /// Check commits that are not on any remote yet
+    Check {
+        /// Check the whole history instead, including what is already published
+        #[arg(long)]
+        all: bool,
+    },
+    /// Check a pull request description or other text, from a file or typed in
+    Text { file: Option<PathBuf> },
+    /// Find your projects and check every push from them
+    Setup {
+        /// Folders to look in
+        #[arg(required = true)]
+        folders: Vec<PathBuf>,
+        /// Your account name, such as your GitHub username
+        #[arg(long)]
+        account: Vec<String>,
+        /// Also add the check to projects you create or clone later
+        #[arg(long)]
+        new_projects: bool,
+        /// Make the changes instead of only listing them
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Check every push from this project
+    Install,
+    /// Stop checking pushes from this project
+    Uninstall,
+    /// Accept one finding as fine
+    Allow {
+        id: String,
+        #[arg(long)]
+        reason: String,
+    },
+    #[command(hide = true)]
+    Hook {
+        #[command(subcommand)]
+        hook: Hook,
+    },
+}
+
+#[derive(Subcommand)]
+enum Hook {
+    CommitMsg { file: PathBuf },
+    PrePush { remote: String, url: String },
+}
+
+fn main() -> ExitCode {
+    let task = Cli::parse().command;
+    let stops = matches!(task, Task::Hook { .. });
+    match run(task) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(error) => {
+            eprintln!("LastLook could not finish: {error:#}");
+            if stops {
+                eprintln!(
+                    "Stopped, because nothing was checked. To go ahead anyway, add --no-verify."
+                );
+            }
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Returns false when something should be stopped.
+fn run(task: Task) -> Result<bool> {
+    let here = Repo::at(".");
+    match task {
+        Task::Check { all } => check(&here, all),
+        Task::Text { file } => {
+            let mut text = String::new();
+            match file {
+                Some(file) => {
+                    text = fs::read_to_string(&file)
+                        .with_context(|| format!("could not read {}", file.display()))?
+                }
+                None => _ = std::io::stdin().read_to_string(&mut text)?,
+            }
+            message(&here, &text, "TEXT HAS PROBLEMS", "the text")
+        }
+        Task::Setup {
+            folders,
+            account,
+            new_projects,
+            yes,
+        } => setup(&folders, account, new_projects, yes),
+        Task::Install => {
+            hooks::install(&here)?;
+            println!("LastLook now checks every push from this project.");
+            Ok(true)
+        }
+        Task::Uninstall => {
+            let removed = hooks::uninstall(&here)?;
+            println!(
+                "{}",
+                if removed {
+                    "LastLook is removed from this project."
+                } else {
+                    "LastLook was not installed here."
+                }
+            );
+            Ok(true)
+        }
+        Task::Allow { id, reason } => allow(&here, &id, &reason),
+        Task::Hook {
+            hook: Hook::CommitMsg { file },
+        } => {
+            let text =
+                fs::read(&file).with_context(|| format!("could not read {}", file.display()))?;
+            let text = String::from_utf8_lossy(&text);
+            // `git commit --verbose` adds the whole change below this line, for reading only.
+            let text = text
+                .split("------------------------ >8 ------------------------")
+                .next()
+                .unwrap_or_default();
+            message(&here, text, "COMMIT STOPPED", "the commit message")
+        }
+        Task::Hook {
+            hook: Hook::PrePush { remote, url },
+        } => pre_push(&here, &remote, &url),
+    }
+}
+
+fn origin(repo: &Repo) -> Option<String> {
+    repo.ask(&["remote", "get-url", "origin"])
+}
+
+fn message(repo: &Repo, text: &str, stopped: &'static str, subject: &str) -> Result<bool> {
+    let personal = config::personal()?;
+    let project = repo.top().map_or_else(
+        |_| Ok(config::Project::default()),
+        |top| config::project(&top),
+    )?;
+    let policy = scan::policy(&personal, &project, origin(repo).as_deref());
+    let report = scan::text(text, &policy, &personal)?;
+    // Committing should stay quiet unless there is something to say.
+    if stopped != "COMMIT STOPPED" || !report.findings.is_empty() {
+        eprint!(
+            "{}",
+            report::write(
+                &report,
+                &Wording {
+                    stopped,
+                    subject: subject.into(),
+                    can_amend: true
+                }
+            )
+        );
+    }
+    Ok(!report.blocks())
+}
+
+fn check(repo: &Repo, all: bool) -> Result<bool> {
+    let without = if all { vec![] } else { repo.remote_tips(None)? };
+    let range = Range {
+        from: vec!["HEAD".into()],
+        without,
+    };
+    let url = origin(repo);
+    look(
+        None,
+        repo,
+        &range,
+        url.as_deref(),
+        "FOUND",
+        if all { "" } else { "unpushed " },
+        !all,
+    )
+}
+
+fn look(
+    remote: Option<&str>,
+    repo: &Repo,
+    range: &Range,
+    url: Option<&str>,
+    stopped: &'static str,
+    kind: &str,
+    can_amend: bool,
+) -> Result<bool> {
+    let personal = config::personal()?;
+    let project = config::project(&repo.top()?)?;
+    let report = scan::Scan {
+        repo,
+        personal: &personal,
+        project: &project,
+        url,
+        remote,
+    }
+    .run(range)?;
+    let subject = report::commits(report.commits, kind);
+    eprint!(
+        "{}",
+        report::write(
+            &report,
+            &Wording {
+                stopped,
+                subject,
+                can_amend
+            }
+        )
+    );
+    Ok(!report.blocks())
+}
+
+fn pre_push(repo: &Repo, remote: &str, url: &str) -> Result<bool> {
+    let input = std::io::read_to_string(std::io::stdin())?;
+    let nothing = |sha: &str| sha.bytes().all(|b| b == b'0');
+    let mut range = Range {
+        from: vec![],
+        without: repo.remote_tips(Some(remote))?,
+    };
+    for line in input.lines().filter(|l| !l.trim().is_empty()) {
+        // Branch names cannot contain spaces, but the local side can be an expression that does.
+        let mut parts = line.rsplitn(4, ' ');
+        let (Some(theirs), Some(_), Some(ours)) = (parts.next(), parts.next(), parts.next()) else {
+            bail!("git described the push in a way LastLook cannot read");
+        };
+        if nothing(ours) {
+            continue;
+        }
+        if repo.has_commit(ours) {
+            range.from.push(ours.into());
+        }
+        // Their latest commit may be one that was never fetched here.
+        if !nothing(theirs) && repo.has_commit(theirs) {
+            range.without.push(theirs.into());
+        }
+    }
+    if range.from.is_empty() {
+        return Ok(true);
+    }
+    look(
+        Some(remote),
+        repo,
+        &range,
+        Some(url),
+        "PUSH STOPPED",
+        "new ",
+        true,
+    )
+}
+
+fn allow(repo: &Repo, id: &str, reason: &str) -> Result<bool> {
+    if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("an id has 16 letters and numbers, as shown next to the finding");
+    }
+    if reason.trim().is_empty() {
+        bail!("give a reason, so you know later why this was fine");
+    }
+    let path = repo.top()?.join(config::PROJECT_FILE);
+    let mut text = if path.exists() {
+        fs::read_to_string(&path)?
+    } else {
+        String::new()
+    };
+    if config::project(&repo.top()?)?
+        .allow
+        .iter()
+        .any(|a| a.id == id)
+    {
+        println!("Already allowed.");
+        return Ok(true);
+    }
+    if !text.is_empty() {
+        text.push_str(if text.ends_with('\n') { "\n" } else { "\n\n" });
+    }
+    let reason = toml::Value::String(reason.into());
+    text.push_str(&format!("[[allow]]\nid = \"{id}\"\nreason = {reason}\n"));
+    toml::from_str::<config::Project>(&text).context("could not add this to .lastlook.toml")?;
+    fs::write(&path, text)?;
+    println!(
+        "Allowed. This is saved in {}, which you can commit.",
+        config::PROJECT_FILE
+    );
+    Ok(true)
+}
+
+fn setup(
+    folders: &[PathBuf],
+    accounts: Vec<String>,
+    new_projects: bool,
+    yes: bool,
+) -> Result<bool> {
+    let mut found: Vec<_> = folders.iter().flat_map(|f| hooks::projects(f)).collect();
+    found.dedup();
+    if !yes {
+        println!("LastLook would check pushes from {} projects:", found.len());
+        found.iter().for_each(|p| println!("  {}", p.display()));
+        println!("\nNothing has changed. Run this again with --yes to go ahead.");
+        return Ok(true);
+    }
+    let folder = config::folder()?;
+    fs::create_dir_all(&folder)?;
+    let settings = folder.join("config.toml");
+    if settings.exists() {
+        println!("Kept your settings in {}", settings.display());
+    } else {
+        let email = Repo::at(".").ask(&["config", "--global", "user.email"]);
+        let emails: Vec<_> = email
+            .into_iter()
+            .filter(|e| !e.ends_with("@users.noreply.github.com"))
+            .collect();
+        let list = |items: Vec<String>| toml::Value::from(items);
+        fs::write(
+            &settings,
+            format!(
+                "# Your own LastLook settings. Keep this file private.\n\n\
+             # Accounts whose repos are yours. Elsewhere, AI credits only give a warning.\n\
+             accounts = {}\n\n\
+             # Addresses you would rather not publish. email can be \"warn\", \"block\" or \"off\".\n\
+             emails = {}\nemail = \"warn\"\n\n\
+             # \"forbid\" or \"allow\". A project's own .lastlook.toml always wins.\n\
+             ai_credit = \"forbid\"\n",
+                list(accounts.clone()),
+                list(emails)
+            ),
+        )?;
+        println!("Wrote your settings to {}", settings.display());
+        if accounts.is_empty() {
+            println!("No --account given, so AI credits will only give a warning.");
+        }
+    }
+    let mut failed = false;
+    for project in &found {
+        match hooks::install(&Repo::at(project)) {
+            Ok(()) => println!("  added    {}", project.display()),
+            Err(e) => {
+                failed = true;
+                println!("  skipped  {}: {e:#}", project.display());
+            }
+        }
+    }
+    if new_projects {
+        match hooks::install_template(&folder) {
+            Ok(()) => println!("New projects will be checked too."),
+            Err(e) => {
+                failed = true;
+                println!("{e:#}");
+            }
+        }
+    }
+    Ok(!failed)
+}
