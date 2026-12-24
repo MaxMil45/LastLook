@@ -91,10 +91,12 @@ With `require`, credits are welcome and you get a reminder when none of the new 
 
 ## Similar tools
 
-[Push Guard](https://github.com/Dragon-Lady/push-guard) also checks pushes for secrets and private paths,
-and covers dependency attacks. [Commit Check](https://github.com/commit-check/commit-check) can enforce
-rules about AI credit. LastLook puts credit, paths, email and secrets in one check, and goes by the real
-username on your computer, to keep false alarms low.
+- [Push Guard](https://github.com/Dragon-Lady/push-guard) also stops pushes that contain secrets or your
+  real username, and it checks for dependency attacks, which LastLook does not. Its documentation says it
+  does not read UTF-16 files, and personal matches cannot be allowed. LastLook reads UTF-16 and binary
+  files, looks for your username only in folder paths, and checks AI credit and commit emails.
+- [Commit Check](https://github.com/commit-check/commit-check) can enforce rules about AI credit.
+- [gitleaks](https://github.com/gitleaks/gitleaks) finds secrets, and LastLook uses it for that.
 
 ## Licence
 

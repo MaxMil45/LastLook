@@ -2,7 +2,8 @@
 
 use serde::Deserialize;
 use std::{
-    path::Path,
+    env, fs,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -16,12 +17,33 @@ pub struct Leak {
     pub commit: String,
 }
 
+/// Programs that were already open when winget installed gitleaks do not have it in their PATH yet.
+fn program() -> PathBuf {
+    let name = format!("gitleaks{}", env::consts::EXE_SUFFIX);
+    let path = env::var_os("PATH").unwrap_or_default();
+    let known = env::split_paths(&path).any(|folder| folder.join(&name).is_file());
+    let winget = env::var_os("LOCALAPPDATA")
+        .filter(|_| !known)
+        .and_then(|local| {
+            let packages = PathBuf::from(local).join("Microsoft/WinGet/Packages");
+            fs::read_dir(packages).ok()?.flatten().find_map(|entry| {
+                let ours = entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("Gitleaks.Gitleaks_");
+                Some(entry.path().join(&name)).filter(|file| ours && file.is_file())
+            })
+        });
+    winget.unwrap_or_else(|| "gitleaks".into())
+}
+
 /// Returns the reason when the check could not be done.
 pub fn find(top: &Path, shas: &[&str]) -> Result<Vec<Leak>, String> {
+    let program = program();
     let mut leaks = vec![];
     // Command lines have a length limit, so long lists go in parts.
     for part in shas.chunks(400) {
-        let out = Command::new("gitleaks")
+        let out = Command::new(&program)
             .current_dir(top)
             .args([
                 "git",
