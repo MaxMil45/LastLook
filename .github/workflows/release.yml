@@ -1,0 +1,67 @@
+name: Downloads
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/release.yml, Cargo.toml, Cargo.lock]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: linux }
+          - { os: macos-latest, target: aarch64-apple-darwin, name: mac-apple }
+          - { os: macos-latest, target: x86_64-apple-darwin, name: mac-intel }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Check that it starts
+        if: matrix.name != 'mac-intel' # The computer that builds it has a different processor.
+        run: target/${{ matrix.target }}/release/lastlook --version
+      - name: Pack it
+        run: |
+          mkdir out
+          cp README.md LICENSE target/${{ matrix.target }}/release/lastlook* out/
+          rm -f out/*.d out/*.pdb
+          cd out
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a ../lastlook-${{ matrix.name }}.zip ./*
+          else
+            tar czf ../lastlook-${{ matrix.name }}.tar.gz ./*
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lastlook-${{ matrix.name }}
+          path: lastlook-${{ matrix.name }}.*
+          if-no-files-found: error
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag matches the version
+        run: test "$TAG" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - run: cd files && sha256sum lastlook-* > checksums.txt
+      # A draft, so nothing is public until someone looks at it and presses Publish.
+      - run: gh release create "$TAG" files/* --draft --verify-tag --title "LastLook $TAG" --generate-notes
