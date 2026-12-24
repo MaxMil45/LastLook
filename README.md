@@ -128,6 +128,10 @@ With `require`, credits are welcome and you get a reminder when none of the new 
   not compressed. It does not open attached files, but tells you they are there.
 - Secrets are not looked for inside photos, PDFs and Office files.
 
+## What comes next
+
+See the [roadmap](ROADMAP.md).
+
 ## Similar tools
 
 - [Push Guard](https://github.com/Dragon-Lady/push-guard) also stops pushes that contain secrets or your
