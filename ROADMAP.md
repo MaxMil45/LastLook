@@ -1,0 +1,71 @@
+# Roadmap
+
+What comes next, in order. Each version should be small enough to finish and useful on its own. Things
+move when real use shows that something else matters more.
+
+## 0.4: Easier to live with
+
+Running 0.3 on 34 real repos found over 300 problems, mostly the same username again and again. The few
+that mattered were hard to pick out.
+
+- [ ] **Group repeats.** Show "your username in a path, 209 times in 12 files" as one entry, with a way
+      to list them all.
+- [ ] **A summary for `lastlook github`.** End with one line per repo, worst first.
+- [ ] **`lastlook github --secrets`.** Look for keys and tokens only.
+- [ ] **Fix a personal email.** When Git is set to publish one, `lastlook setup` offers to use the private
+      address GitHub gives you instead.
+- [ ] **`lastlook doctor`.** Say what is missing: gitleaks, `gh`, settings, or projects that are not
+      covered.
+
+Done when: a scan of every repo fits on one screen, and a new user can set everything up without the README.
+
+## 0.5: Secrets where nobody looks
+
+Today gitleaks reads only what Git shows as text, so a key in a Word file goes through.
+
+- [ ] Look for secrets in the text of Office files, PDFs and UTF-16 files.
+- [ ] Look for secrets in `lastlook file` and `lastlook text`, not only in commits.
+- [ ] Read compressed earlier versions that are still saved inside a PDF.
+
+Done when: the same made-up key is found in a `.txt`, `.docx`, `.xlsx`, `.pptx`, `.pdf` and UTF-16 file, both in
+a push and with `lastlook file`.
+
+## 0.6: Everything a phone makes
+
+- [ ] Find the location in MP4 and MOV videos, without reading the whole file into memory.
+- [ ] Clean HEIC photos, and try it on photos from real phones.
+- [ ] `lastlook clean` for the author name and other details in Office files. Comments and tracked changes
+      stay for a person to decide.
+
+Done when: a photo and a video straight from an iPhone and an Android phone are both caught and cleaned, or the
+report says plainly that they cannot be cleaned.
+
+## 0.7: What is written on GitHub itself
+
+- [ ] Check pull request descriptions, issues, comments and release notes with `lastlook github`.
+- [ ] Check gists and wikis.
+- [ ] A GitHub Action, to catch web edits and pushes made with `--no-verify`. It cannot know your username
+      unless you tell it, and saying it in a public file would give it away, so it needs a GitHub secret.
+
+## 1.0: Ready for anyone
+
+- [ ] Signed downloads, so Windows and Mac do not warn. This costs money each year, so it is a decision first.
+- [ ] Install with `winget` and Homebrew.
+- [ ] The right-click menu on Mac.
+- [ ] A promise that settings and commands will keep working in later versions.
+
+## Maybe
+
+These need a small experiment before they earn a place above.
+
+- Text that is still there under a black box in a PDF. Very useful, but a table with dark cells must not
+  cause a false alarm.
+- Faces, screens and addresses in pictures. This needs a large model, and would be wrong often.
+- Older `.doc`, `.xls` and `.ppt` files.
+
+## Not planned
+
+- Sending your files, or anything about them, anywhere.
+- Saying that something is safe. LastLook says only what it checked and what it found.
+- Helping to hide AI use where a project asks for it to be credited.
+- Rewriting published history for you. It affects everyone who uses the repo.
