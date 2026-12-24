@@ -59,7 +59,9 @@ pub fn write(report: &Report, wording: &Wording) -> String {
         .findings
         .iter()
         .partition(|f| f.kind == Kind::Email && !f.blocks && !f.commit.is_empty());
-    let (stops, warnings): (Vec<_>, Vec<_>) = others.into_iter().partition(|f| f.blocks);
+    let (mut stops, warnings): (Vec<_>, Vec<_>) = others.into_iter().partition(|f| f.blocks);
+    // Only the first ones are shown, and a secret must never be among the rest.
+    stops.sort_by_key(|f| f.kind != Kind::Secret);
 
     if report.incomplete && stops.is_empty() && warnings.is_empty() {
         let _ = writeln!(
@@ -156,5 +158,35 @@ fn help(out: &mut String, report: &Report, wording: &Wording, has: &dyn Fn(Kind)
             out,
             "  False alarm? lastlook allow <id> --reason \"why it is fine\""
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_secret_is_shown_even_after_many_other_problems() {
+        let finding = |kind, what: &str| Finding {
+            kind,
+            blocks: true,
+            commit: String::new(),
+            place: String::new(),
+            what: what.into(),
+            id: String::new(),
+        };
+        let mut findings: Vec<_> = (0..=SHOWN).map(|_| finding(Kind::Path, "Path")).collect();
+        findings.push(finding(Kind::Secret, "Possible secret"));
+        let report = Report {
+            findings,
+            ..Report::default()
+        };
+        let wording = Wording {
+            stopped: "FOUND",
+            subject: "a test".into(),
+            can_amend: false,
+        };
+        let text = write(&report, &wording);
+        assert!(text.contains("Possible secret") && text.contains("... and 2 more"));
     }
 }
