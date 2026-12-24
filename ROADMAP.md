@@ -1,9 +1,24 @@
-# Roadmap
+# 🗺️ Roadmap
 
-What comes next, in order. Each version should be small enough to finish and useful on its own. Things
-move when real use shows that something else matters more.
+What comes next, in order. Each version should be small enough to finish and useful on its own.
 
-## 0.4: Easier to live with
+| | Version | What it gives you |
+|:-:|---|---|
+| ✅ | [**0.3**](https://github.com/MaxMil45/LastLook/pulls?q=is%3Amerged) | Looks inside PDFs, checks what is already on GitHub |
+| 🔨 | [**0.4**](#-04-easier-to-live-with) | Reports short enough to act on |
+| ⏳ | [**0.5**](#-05-secrets-where-nobody-looks) | Keys found inside documents |
+| ⏳ | [**0.6**](#-06-everything-a-phone-makes) | Videos, and cleaning iPhone photos and Office files |
+| ⏳ | [**0.7**](#-07-what-is-written-on-github-itself) | Pull requests, issues, comments and gists |
+| 🏁 | [**1.0**](#-10-ready-for-anyone) | Signed, and easy to install |
+
+✅ done · 🔨 being built · ⏳ planned · 🏁 the goal
+
+> [!NOTE]
+> The order can change when real use shows that something else matters more.
+
+---
+
+## 🔨 0.4 Easier to live with
 
 Running 0.3 on 34 real repos found over 300 problems, mostly the same username again and again. The few
 that mattered were hard to pick out.
@@ -17,9 +32,12 @@ that mattered were hard to pick out.
 - [ ] **`lastlook doctor`.** Say what is missing: gitleaks, `gh`, settings, or projects that are not
       covered.
 
-Done when: a scan of every repo fits on one screen, and a new user can set everything up without the README.
+> [!TIP]
+> **Done when** a scan of every repo fits on one screen, and a new user can set everything up without the README.
 
-## 0.5: Secrets where nobody looks
+---
+
+## ⏳ 0.5 Secrets where nobody looks
 
 Today gitleaks reads only what Git shows as text, so a key in a Word file goes through.
 
@@ -27,34 +45,44 @@ Today gitleaks reads only what Git shows as text, so a key in a Word file goes t
 - [ ] Look for secrets in `lastlook file` and `lastlook text`, not only in commits.
 - [ ] Read compressed earlier versions that are still saved inside a PDF.
 
-Done when: the same made-up key is found in a `.txt`, `.docx`, `.xlsx`, `.pptx`, `.pdf` and UTF-16 file, both in
-a push and with `lastlook file`.
+> [!TIP]
+> **Done when** the same made-up key is found in a `.txt`, `.docx`, `.xlsx`, `.pptx`, `.pdf` and UTF-16 file, both in
+> a push and with `lastlook file`.
 
-## 0.6: Everything a phone makes
+---
+
+## ⏳ 0.6 Everything a phone makes
 
 - [ ] Find the location in MP4 and MOV videos, without reading the whole file into memory.
 - [ ] Clean HEIC photos, and try it on photos from real phones.
 - [ ] `lastlook clean` for the author name and other details in Office files. Comments and tracked changes
       stay for a person to decide.
 
-Done when: a photo and a video straight from an iPhone and an Android phone are both caught and cleaned, or the
-report says plainly that they cannot be cleaned.
+> [!TIP]
+> **Done when** a photo and a video straight from an iPhone and an Android phone are both caught and cleaned, or the
+> report says plainly that they cannot be cleaned.
 
-## 0.7: What is written on GitHub itself
+---
+
+## ⏳ 0.7 What is written on GitHub itself
 
 - [ ] Check pull request descriptions, issues, comments and release notes with `lastlook github`.
 - [ ] Check gists and wikis.
 - [ ] A GitHub Action, to catch web edits and pushes made with `--no-verify`. It cannot know your username
       unless you tell it, and saying it in a public file would give it away, so it needs a GitHub secret.
 
-## 1.0: Ready for anyone
+---
+
+## 🏁 1.0 Ready for anyone
 
 - [ ] Signed downloads, so Windows and Mac do not warn. This costs money each year, so it is a decision first.
 - [ ] Install with `winget` and Homebrew.
 - [ ] The right-click menu on Mac.
 - [ ] A promise that settings and commands will keep working in later versions.
 
-## Maybe
+---
+
+## 💭 Maybe
 
 These need a small experiment before they earn a place above.
 
@@ -63,7 +91,9 @@ These need a small experiment before they earn a place above.
 - Faces, screens and addresses in pictures. This needs a large model, and would be wrong often.
 - Older `.doc`, `.xls` and `.ppt` files.
 
-## Not planned
+---
+
+## 🚫 Not planned
 
 - Sending your files, or anything about them, anywhere.
 - Saying that something is safe. LastLook says only what it checked and what it found.
