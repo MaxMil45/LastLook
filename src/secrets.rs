@@ -37,6 +37,13 @@ fn program() -> PathBuf {
     winget.unwrap_or_else(|| "gitleaks".into())
 }
 
+pub fn installed() -> bool {
+    Command::new(program())
+        .arg("version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
 /// Returns the reason when the check could not be done.
 pub fn find(top: &Path, shas: &[&str]) -> Result<Vec<Leak>, String> {
     let program = program();

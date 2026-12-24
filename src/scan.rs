@@ -100,6 +100,7 @@ pub struct Scan<'a> {
     pub url: Option<&'a str>,
     /// The remote being pushed to. `None` when nothing is being pushed.
     pub remote: Option<&'a str>,
+    pub only_secrets: bool,
 }
 
 impl Scan<'_> {
@@ -109,15 +110,23 @@ impl Scan<'_> {
             commits: commits.len(),
             ..Report::default()
         };
-        report.checked.extend(["AI credit", "file paths", "email"]);
+        if self.only_secrets {
+            report
+                .unchecked
+                .push("anything but secrets, and files that are not plain text".into());
+        } else {
+            report.checked.extend(["AI credit", "file paths", "email"]);
+        }
         if !commits.is_empty() {
             let top = self.repo.top()?;
             let shas: Vec<_> = commits.iter().map(|c| c.sha.as_str()).collect();
             // gitleaks is the slowest part, so it runs alongside the rest.
             std::thread::scope(|scope| {
                 let leaks = scope.spawn(|| secrets::find(&top, &shas));
-                self.messages(&commits, range, &mut report)?;
-                self.lines(range, &mut report)?;
+                if !self.only_secrets {
+                    self.messages(&commits, range, &mut report)?;
+                    self.lines(range, &mut report)?;
+                }
                 let leaks = leaks
                     .join()
                     .unwrap_or_else(|_| Err("the check crashed".into()));
@@ -125,7 +134,9 @@ impl Scan<'_> {
                 anyhow::Ok(())
             })?;
         }
-        self.tags(range, &mut report)?;
+        if !self.only_secrets {
+            self.tags(range, &mut report)?;
+        }
         let allowed: HashSet<_> = self.project.allow.iter().map(|a| a.id.as_str()).collect();
         report.findings.retain(|f| !allowed.contains(f.id.as_str()));
         Ok(report)

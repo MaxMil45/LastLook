@@ -34,11 +34,20 @@ enum Task {
         /// Check the whole history instead, including what is already published
         #[arg(long)]
         all: bool,
+        /// Show every problem, even when there are many of the same kind
+        #[arg(long)]
+        list: bool,
     },
     /// Check everything already on GitHub, for all your repos or the ones you name
     Github {
         /// An account, or one repo as account/repo. Leave out for your own account
         names: Vec<String>,
+        /// Look for keys and tokens only
+        #[arg(long)]
+        secrets: bool,
+        /// Show every problem in every repo, instead of a summary
+        #[arg(long)]
+        list: bool,
     },
     /// Check a pull request description or other text, from a file or typed in
     Text { file: Option<PathBuf> },
@@ -49,6 +58,9 @@ enum Task {
         /// Keep the window open until Enter is pressed
         #[arg(long)]
         wait: bool,
+        /// Show every problem, even when there are many of the same kind
+        #[arg(long)]
+        list: bool,
     },
     /// Make copies of photos without the location, name and camera number
     Clean {
@@ -120,8 +132,12 @@ fn main() -> ExitCode {
 fn run(task: Task) -> Result<bool> {
     let here = Repo::at(".");
     match task {
-        Task::Check { all } => check(&here, all),
-        Task::Github { names } => published::check(&names),
+        Task::Check { all, list } => check(&here, all, list),
+        Task::Github {
+            names,
+            secrets,
+            list,
+        } => published::check(&names, secrets, list),
         Task::Text { file } => {
             let mut text = String::new();
             match file {
@@ -139,8 +155,8 @@ fn run(task: Task) -> Result<bool> {
             new_projects,
             yes,
         } => setup(&folders, account, new_projects, yes),
-        Task::File { files, wait } => {
-            let result = look_inside(&files);
+        Task::File { files, wait, list } => {
+            let result = look_inside(&files, list);
             if wait {
                 if let Err(error) = &result {
                     eprintln!("LastLook could not finish: {error:#}");
@@ -233,7 +249,8 @@ fn message(repo: &Repo, text: &str, stopped: &'static str, subject: &str) -> Res
                 &Wording {
                     stopped,
                     subject: subject.into(),
-                    can_amend: true
+                    can_amend: true,
+                    list: None
                 }
             )
         );
@@ -241,33 +258,35 @@ fn message(repo: &Repo, text: &str, stopped: &'static str, subject: &str) -> Res
     Ok(!report.blocks())
 }
 
-fn look_inside(files: &[PathBuf]) -> Result<bool> {
+fn look_inside(files: &[PathBuf], list: bool) -> Result<bool> {
     let (looked, report) = scan::files(files, &config::personal()?)?;
     let wording = Wording {
         stopped: "FOUND",
         subject: report::count(looked, "file"),
         can_amend: true,
+        list: (!list).then_some("lastlook file --list <files>"),
     };
     eprint!("{}", report::write(&report, &wording));
     Ok(!report.blocks() && !report.incomplete)
 }
 
-fn check(repo: &Repo, all: bool) -> Result<bool> {
+fn check(repo: &Repo, all: bool, list: bool) -> Result<bool> {
     let without = if all { vec![] } else { repo.remote_tips(None)? };
     let range = Range {
         from: vec!["HEAD".into()],
         without,
     };
     let url = origin(repo);
-    look(
-        None,
-        repo,
-        &range,
-        url.as_deref(),
-        "FOUND",
-        if all { "" } else { "unpushed " },
-        !all,
-    )
+    look(None, repo, &range, url.as_deref(), |commits| Wording {
+        stopped: "FOUND",
+        subject: report::commits(commits, if all { "" } else { "unpushed " }),
+        can_amend: !all,
+        list: match (list, all) {
+            (true, _) => None,
+            (false, true) => Some("lastlook check --all --list"),
+            (false, false) => Some("lastlook check --list"),
+        },
+    })
 }
 
 fn look(
@@ -275,9 +294,7 @@ fn look(
     repo: &Repo,
     range: &Range,
     url: Option<&str>,
-    stopped: &'static str,
-    kind: &str,
-    can_amend: bool,
+    wording: impl FnOnce(usize) -> Wording,
 ) -> Result<bool> {
     let personal = config::personal()?;
     let project = config::project(&repo.top()?)?;
@@ -287,20 +304,10 @@ fn look(
         project: &project,
         url,
         remote,
+        only_secrets: false,
     }
     .run(range)?;
-    let subject = report::commits(report.commits, kind);
-    eprint!(
-        "{}",
-        report::write(
-            &report,
-            &Wording {
-                stopped,
-                subject,
-                can_amend
-            }
-        )
-    );
+    eprint!("{}", report::write(&report, &wording(report.commits)));
     Ok(!report.blocks())
 }
 
@@ -331,15 +338,12 @@ fn pre_push(repo: &Repo, remote: &str, url: &str) -> Result<bool> {
     if range.from.is_empty() {
         return Ok(true);
     }
-    look(
-        Some(remote),
-        repo,
-        &range,
-        Some(url),
-        "PUSH STOPPED",
-        "new ",
-        true,
-    )
+    look(Some(remote), repo, &range, Some(url), |commits| Wording {
+        stopped: "PUSH STOPPED",
+        subject: report::commits(commits, "new "),
+        can_amend: true,
+        list: Some("lastlook check --list"),
+    })
 }
 
 fn allow(repo: &Repo, id: &str, reason: &str) -> Result<bool> {
@@ -386,7 +390,10 @@ fn setup(
     let mut found: Vec<_> = folders.iter().flat_map(|f| hooks::projects(f)).collect();
     found.dedup();
     if !yes {
-        println!("LastLook would check pushes from {} projects:", found.len());
+        println!(
+            "LastLook would check pushes from {}:",
+            report::count(found.len(), "project")
+        );
         found.iter().for_each(|p| println!("  {}", p.display()));
         println!("\nNothing has changed. Run this again with --yes to go ahead.");
         return Ok(true);

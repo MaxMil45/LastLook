@@ -1,12 +1,14 @@
 //! Turns a report into words. Never says "safe", and never repeats what was found.
 
 use crate::scan::{Finding, Kind, Report};
-use std::fmt::Write;
+use std::{collections::HashSet, fmt::Write};
 
-const SHOWN: usize = 20;
+/// Up to this many problems of one kind are all shown. With more, only the first few are.
+const MANY: usize = 10;
+const FEW: usize = 3;
 
 /// File names and Git's messages can contain control characters that would confuse a terminal.
-fn clean(text: &str) -> String {
+pub fn clean(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()
@@ -33,10 +35,42 @@ fn row(out: &mut String, finding: &Finding) {
     }
 }
 
-fn rows(out: &mut String, findings: &[&Finding]) {
-    findings.iter().take(SHOWN).for_each(|f| row(out, f));
-    if findings.len() > SHOWN {
-        let _ = writeln!(out, "  ... and {} more", findings.len() - SHOWN);
+/// The same problem again and again is one entry, so it cannot bury the others. Secrets are always
+/// shown one by one, because each needs its own action.
+fn rows(out: &mut String, findings: &[&Finding], list: Option<&str>) {
+    let mut kinds: Vec<&str> = vec![];
+    for finding in findings {
+        if !kinds.contains(&finding.what.as_str()) {
+            kinds.push(&finding.what);
+        }
+    }
+    let mut folded = false;
+    for kind in kinds {
+        let same: Vec<_> = findings.iter().filter(|f| f.what == kind).collect();
+        if list.is_none() || same.len() <= MANY || same[0].kind == Kind::Secret {
+            same.iter().for_each(|f| row(out, f));
+            continue;
+        }
+        folded = true;
+        same.iter().take(FEW).for_each(|f| row(out, f));
+        let files: HashSet<_> = same
+            .iter()
+            .map(|f| {
+                f.place
+                    .rsplit_once(" line ")
+                    .map_or(&*f.place, |(file, _)| file)
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "  ... and {} more like this, {} in {}",
+            same.len() - FEW,
+            same.len(),
+            count(files.len(), "place")
+        );
+    }
+    if let Some(command) = list.filter(|_| folded) {
+        let _ = writeln!(out, "\n  To see every one: {command}");
     }
 }
 
@@ -47,6 +81,8 @@ pub struct Wording {
     pub subject: String,
     /// False when the commits are already published, so amending is the wrong advice.
     pub can_amend: bool,
+    /// The command that shows everything. `None` when this already does.
+    pub list: Option<&'static str>,
 }
 
 pub fn commits(n: usize, kind: &str) -> String {
@@ -60,7 +96,7 @@ pub fn write(report: &Report, wording: &Wording) -> String {
         .iter()
         .partition(|f| f.kind == Kind::Email && !f.blocks && !f.commit.is_empty());
     let (mut stops, warnings): (Vec<_>, Vec<_>) = others.into_iter().partition(|f| f.blocks);
-    // Only the first ones are shown, and a secret must never be among the rest.
+    // The most urgent come first.
     stops.sort_by_key(|f| f.kind != Kind::Secret);
 
     if report.incomplete && stops.is_empty() && warnings.is_empty() {
@@ -80,11 +116,11 @@ pub fn write(report: &Report, wording: &Wording) -> String {
             "{}: {problems} in {}\n",
             wording.stopped, wording.subject
         );
-        rows(&mut out, &stops);
+        rows(&mut out, &stops, wording.list);
     }
     if !warnings.is_empty() {
         let _ = writeln!(out, "{}Warnings:", if stops.is_empty() { "" } else { "\n" });
-        rows(&mut out, &warnings);
+        rows(&mut out, &warnings, wording.list);
     }
     if !emails.is_empty() {
         let use_ = if emails.len() == 1 { "uses" } else { "use" };
@@ -166,7 +202,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_secret_is_shown_even_after_many_other_problems() {
+    fn repeats_are_folded_but_secrets_never_are() {
         let finding = |kind, what: &str| Finding {
             kind,
             blocks: true,
@@ -175,18 +211,27 @@ mod tests {
             what: what.into(),
             id: String::new(),
         };
-        let mut findings: Vec<_> = (0..=SHOWN).map(|_| finding(Kind::Path, "Path")).collect();
-        findings.push(finding(Kind::Secret, "Possible secret"));
+        let mut findings: Vec<_> = (0..12).map(|_| finding(Kind::Path, "Path")).collect();
+        findings.extend((0..12).map(|_| finding(Kind::Secret, "Possible secret")));
         let report = Report {
             findings,
             ..Report::default()
         };
-        let wording = Wording {
+        let mut wording = Wording {
             stopped: "FOUND",
             subject: "a test".into(),
             can_amend: false,
+            list: Some("lastlook check --list"),
         };
         let text = write(&report, &wording);
-        assert!(text.contains("Possible secret") && text.contains("... and 2 more"));
+        assert!(text.contains("24 problems"), "{text}");
+        assert!(text.contains("... and 9 more like this, 12 in 1 place\n"));
+        assert!(text.contains("To see every one: lastlook check --list"));
+        assert_eq!(text.matches("  Possible secret").count(), 12);
+        assert!(text.find("Possible secret") < text.find("  Path "));
+        wording.list = None;
+        let text = write(&report, &wording);
+        assert_eq!(text.matches("  Path ").count(), 12);
+        assert!(!text.contains("more like this"));
     }
 }

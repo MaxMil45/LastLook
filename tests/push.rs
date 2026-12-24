@@ -544,6 +544,53 @@ fn what_is_already_on_github_is_checked() {
 }
 
 #[test]
+fn several_repos_get_one_line_each_with_the_worst_first() {
+    let w = World::new("accounts = [\"zofia\"]");
+    w.commit("a.txt", r"C:\Users\zofia\dev", "add");
+    w.git(&["push", "-q", "--no-verify", "origin", "main"]);
+    w.git_in(w.root.path(), &["init", "-q", "--bare", "empty.git"]);
+    for (folder, name) in [("remote", "work"), ("empty", "empty")] {
+        let real = w.root.path().join(format!("{folder}.git"));
+        let real = real.display().to_string().replace('\\', "/");
+        let address = format!("https://github.com/zofia/{name}");
+        w.git(&[
+            "config",
+            "--global",
+            &format!("url.{real}.insteadOf"),
+            &address,
+        ]);
+    }
+    let repos = ["zofia/empty", "zofia/gone/", "zofia/work"];
+    assert!(!w.lastlook(&["github", repos[1]]).0, "not a name");
+    let (ok, text) = w.lastlook(&["github", repos[0], repos[2]]);
+    assert!(!ok && text.contains("Nothing found in 1 repo."), "{text}");
+    assert!(!text.contains("a.txt"), "details are left out: {text}");
+    let line = text.lines().find(|l| l.starts_with("zofia/work")).unwrap();
+    let numbers: Vec<_> = line.split_whitespace().skip(1).take(2).collect();
+    assert_eq!(numbers, ["0", "1"], "{text}");
+    let (_, text) = w.lastlook(&["github", "--list", repos[0], repos[2]]);
+    assert!(text.contains("a.txt line 1"), "{text}");
+}
+
+#[test]
+fn secrets_can_be_the_only_thing_looked_for() {
+    let w = World::new("accounts = [\"zofia\"]");
+    let key = "aws_secret = \"WIZlq83kfPx0aMd92LsTvBn47RyUe1HgCjXo5DzK\"";
+    w.commit("a.txt", format!("C:\\Users\\zofia\\dev\n{key}\n"), "add");
+    w.git(&["push", "-q", "--no-verify", "origin", "main"]);
+    let remote = w.root.path().join("remote.git").display().to_string();
+    let real = format!("url.{}.insteadOf", remote.replace('\\', "/"));
+    w.git(&["config", "--global", &real, "https://github.com/zofia/work"]);
+    let (ok, text) = w.lastlook(&["github", "--secrets", "zofia/work"]);
+    assert!(!ok);
+    // Without gitleaks there is nothing to look with, and it must say so.
+    if !text.contains("needs gitleaks") {
+        assert!(text.contains("1 problem in 1 repo, 1 of them"), "{text}");
+        assert!(!text.contains("Your username"), "{text}");
+    }
+}
+
+#[test]
 fn a_repo_that_cannot_be_copied_is_not_reported_as_fine() {
     let w = World::new("");
     let real = "url./nowhere/at/all.insteadOf";
