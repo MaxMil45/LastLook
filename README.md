@@ -79,6 +79,20 @@ This adds LastLook to the right-click menu in Windows, under **Send to**. You ca
 `lastlook clean photo.jpg` makes a copy without the location, name and camera number. The picture keeps
 its quality and the original is not changed. It works for JPEG, PNG and WebP.
 
+## Check what is already on GitHub
+
+```sh
+lastlook github
+```
+
+This checks the whole history of every repo you own, private ones too: all branches, tags and pull
+requests, including anything added once and deleted later. It needs
+[GitHub's own tool](https://cli.github.com), signed in, and gitleaks to find keys and tokens. Name one
+repo with `lastlook github account/repo`. It only reads, and deletes its temporary copies afterwards.
+
+If it finds a real key, replace the key where it was issued first. Deleting it from GitHub is not enough,
+because others may already have a copy.
+
 ## Other commands
 
 | | |
@@ -103,6 +117,8 @@ With `require`, credits are welcome and you get a reminder when none of the new 
 
 - It never says a push is safe, only what it checked and what it found.
 - `git push --no-verify` skips it.
+- `lastlook github` leaves out forks, unless you name them, and does not see issues, gists, wikis, releases
+  or Actions logs.
 - It does not see anything you write on GitHub itself, such as pull request descriptions, web edits and
   squash merges. Use `lastlook text` for descriptions.
 - It cannot look inside videos, older `.doc` files or files with a password. In a push it searches them

@@ -7,6 +7,7 @@ mod hooks;
 mod paths;
 mod pdfs;
 mod photos;
+mod published;
 mod report;
 mod right_click;
 mod scan;
@@ -33,6 +34,11 @@ enum Task {
         /// Check the whole history instead, including what is already published
         #[arg(long)]
         all: bool,
+    },
+    /// Check everything already on GitHub, for all your repos or the ones you name
+    Github {
+        /// An account, or one repo as account/repo. Leave out for your own account
+        names: Vec<String>,
     },
     /// Check a pull request description or other text, from a file or typed in
     Text { file: Option<PathBuf> },
@@ -115,6 +121,7 @@ fn run(task: Task) -> Result<bool> {
     let here = Repo::at(".");
     match task {
         Task::Check { all } => check(&here, all),
+        Task::Github { names } => published::check(&names),
         Task::Text { file } => {
             let mut text = String::new();
             match file {

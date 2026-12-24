@@ -60,6 +60,43 @@ impl Repo {
         Self { dir: dir.into() }
     }
 
+    /// Copies a repo with all its branches, tags and pull requests, but without unpacking its files.
+    pub fn copy(url: &str, folder: &Path) -> Result<Self> {
+        let repo = Self::at(folder);
+        // An empty template keeps hooks out. Never stop to ask for a password.
+        let out = repo
+            .command(&["clone", "--quiet", "--no-checkout", "--template="])
+            .args(["--config", "remote.origin.fetch=+refs/*:refs/published/*"])
+            .args(["--", url, "."])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .stdin(Stdio::null())
+            .output()
+            .context("could not start git")?;
+        if !out.status.success() {
+            bail!(
+                "it could not be copied: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(repo)
+    }
+
+    /// The latest commit of every branch and pull request, and every tag.
+    pub fn everything(&self) -> Result<Vec<String>> {
+        let list = self.run(
+            &["for-each-ref", "--format=%(objecttype) %(objectname)"],
+            "",
+        )?;
+        let unique: HashSet<_> = list
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(kind, _)| ["commit", "tag"].contains(kind))
+            .map(|(_, sha)| sha.to_string())
+            .collect();
+        Ok(unique.into_iter().collect())
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new("git");
         command
