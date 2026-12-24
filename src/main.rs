@@ -5,6 +5,7 @@ mod files;
 mod git;
 mod hooks;
 mod paths;
+mod pdfs;
 mod photos;
 mod report;
 mod right_click;
@@ -35,7 +36,7 @@ enum Task {
     },
     /// Check a pull request description or other text, from a file or typed in
     Text { file: Option<PathBuf> },
-    /// Look inside photos, Office files and text files, or everything in a folder
+    /// Look inside photos, PDFs, Office files and text files, or everything in a folder
     File {
         #[arg(required = true)]
         files: Vec<PathBuf>,

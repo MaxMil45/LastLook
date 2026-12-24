@@ -478,5 +478,38 @@ fn documents_are_checked_in_a_push() {
         .next()
         .unwrap();
     assert!(w.lastlook(&["allow", id, "--reason", "example"]).0);
-    assert!(w.accepted().contains("photos and Office files"));
+    assert!(w.accepted().contains("photos, PDFs and Office files"));
+}
+
+#[test]
+fn a_pdf_made_only_of_plain_characters_is_read_whole() {
+    let w = World::new("");
+    // Git shows this as ordinary lines, and the username is only visible once it is unpacked.
+    let hex: String = r"C:\Users\zofia\dev"
+        .bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut pdf = String::from("%PDF-1.4\n");
+    let mut places = String::new();
+    for (number, part) in (1..).zip([
+        "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+        "<</Type/Pages/Kids[3 0 R]/Count 1>>".to_string(),
+        "<</Type/Page/Parent 2 0 R/Contents 4 0 R>>".to_string(),
+        format!(
+            "<</Filter/ASCIIHexDecode/Length {}>>stream\n{hex}\nendstream",
+            hex.len()
+        ),
+    ]) {
+        places += &format!("{:010} 00000 n \n", pdf.len());
+        pdf += &format!("{number} 0 obj\n{part}\nendobj\n");
+    }
+    let table = pdf.len();
+    pdf += &format!("xref\n0 5\n0000000000 65535 f \n{places}trailer\n<</Size 5/Root 1 0 R>>\n");
+    pdf += &format!("startxref\n{table}\n%%EOF\n");
+    w.commit("report.PDF", pdf, "report");
+    w.refused("Your username in a path");
+    assert!(
+        !w.lastlook(&["check"]).1.contains("NOT checked: report.PDF"),
+        "it is not damaged"
+    );
 }

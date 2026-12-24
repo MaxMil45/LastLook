@@ -131,6 +131,11 @@ fn help(out: &mut String, report: &Report, wording: &Wording, has: &dyn Fn(Kind)
             "Document: in Office, accept or reject the changes, then use File > Info > Inspect Document.",
         );
     }
+    if has(Kind::Pdf) {
+        tips.push(
+            "PDF: remove this in the program the PDF came from, then export it again. A black box over text does not remove it.",
+        );
+    }
     if tips.is_empty() {
         return;
     }

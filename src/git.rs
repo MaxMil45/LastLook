@@ -43,6 +43,7 @@ pub enum Change<'a> {
     Added {
         commit: &'a str,
         file: &'a str,
+        blob: &'a str,
         line: u64,
         text: &'a [u8],
     },
@@ -317,6 +318,7 @@ impl Repo {
                     each(Change::Added {
                         commit: &commit,
                         file: &file,
+                        blob: &blob,
                         line: number,
                         text,
                     });
