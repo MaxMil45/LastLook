@@ -23,10 +23,10 @@ What comes next, in order. Each version should be small enough to finish and use
 Running 0.3 on 34 real repos found over 300 problems, mostly the same username again and again. The few
 that mattered were hard to pick out.
 
-- [ ] **Group repeats.** Show "your username in a path, 209 times in 12 files" as one entry, with a way
+- [x] **Group repeats.** Show "your username in a path, 209 times in 12 files" as one entry, with a way
       to list them all.
-- [ ] **A summary for `lastlook github`.** End with one line per repo, worst first.
-- [ ] **`lastlook github --secrets`.** Look for keys and tokens only.
+- [x] **A summary for `lastlook github`.** End with one line per repo, worst first.
+- [x] **`lastlook github --secrets`.** Look for keys and tokens only.
 - [ ] **Fix a personal email.** When Git is set to publish one, `lastlook setup` offers to use the private
       address GitHub gives you instead.
 - [ ] **`lastlook doctor`.** Say what is missing: gitleaks, `gh`, settings, or projects that are not

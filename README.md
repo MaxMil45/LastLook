@@ -88,7 +88,8 @@ lastlook github
 This checks the whole history of every repo you own, private ones too: all branches, tags and pull
 requests, including anything added once and deleted later. It needs
 [GitHub's own tool](https://cli.github.com), signed in, and gitleaks to find keys and tokens. Name one
-repo with `lastlook github account/repo`. It only reads, and deletes its temporary copies afterwards.
+repo with `lastlook github account/repo`. Add `--secrets` to look for keys and tokens only, or `--list` for
+every detail. It only reads, and deletes its temporary copies afterwards.
 
 If it finds a real key, replace the key where it was issued first. Deleting it from GitHub is not enough,
 because others may already have a copy.
@@ -99,6 +100,7 @@ because others may already have a copy.
 |---|---|
 | `lastlook check` | Check commits you have not pushed yet |
 | `lastlook check --all` | Check the whole history, including what is already published |
+| `lastlook check --list` | Show every problem, even when there are many of the same kind |
 | `lastlook text pr.md` | Check a pull request description before you post it |
 | `lastlook install`, `lastlook uninstall` | Turn it on or off for one project |
 
