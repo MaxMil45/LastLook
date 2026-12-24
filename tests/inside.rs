@@ -1,5 +1,6 @@
-//! Photos and Office files, made here so that every byte is known.
+//! Photos, PDFs and Office files, made here so that every byte is known.
 
+use lopdf::{Dictionary, Document, Object, SaveOptions, Stream, dictionary, text_string};
 use std::{
     fs,
     io::Write,
@@ -112,6 +113,46 @@ fn office(parts: &[(&str, &[u8])]) -> Vec<u8> {
 fn word(body: &str) -> Vec<u8> {
     let xml = format!(r#"<w:document xmlns:w="w"><w:body><w:p>{body}</w:p></w:body></w:document>"#);
     office(&[("word/document.xml", xml.as_bytes())])
+}
+
+/// A PDF with one page that shows `content`, and whatever `more` adds to it.
+fn pdf(content: &[u8], more: impl FnOnce(&mut Document, &mut Dictionary)) -> Document {
+    let mut pdf = Document::with_version("1.5");
+    let pages = pdf.new_object_id();
+    let font = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let content = pdf.add_object(Stream::new(dictionary! {}, content.to_vec()));
+    let mut page = dictionary! {
+        "Type" => "Page", "Parent" => pages, "Contents" => content,
+        "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+    };
+    more(&mut pdf, &mut page);
+    let page = pdf.add_object(page);
+    let kids = dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 };
+    pdf.objects.insert(pages, kids.into());
+    let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    pdf.trailer.set("Root", catalog);
+    pdf
+}
+
+fn saved(mut pdf: Document) -> Vec<u8> {
+    let mut out = vec![];
+    pdf.save_to(&mut out).unwrap();
+    out
+}
+
+/// A PDF with a mark on the page, such as a comment.
+fn marked(kind: &str, words: &str) -> Vec<u8> {
+    saved(pdf(b"", |_, page| {
+        let mark = dictionary! {
+            "Type" => "Annot", "Subtype" => kind, "Contents" => text_string(words),
+            "Rect" => vec![0.into(), 0.into(), 9.into(), 9.into()],
+        };
+        page.set("Annots", vec![mark.into()]);
+    }))
 }
 
 struct Desk(TempDir);
@@ -302,7 +343,7 @@ fn files_that_cannot_be_read_are_never_reported_as_fine() {
             "locked.docx",
             b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\0\0".as_slice(),
         ),
-        ("scan.pdf", b"%PDF-1.7\n".as_slice()),
+        ("cut.pdf", b"%PDF-1.7\n".as_slice()),
         ("cut.jpg", &photo[..40]),
     ] {
         desk.stops(name, content, "COULD NOT CHECK EVERYTHING");
@@ -325,4 +366,154 @@ fn a_folder_is_checked_all_the_way_down() {
     desk.put("photos/deep/a.jpg", &jpeg(&exif(Some(51))));
     let (ok, text) = desk.run("file", &desk.0.path().join("photos"));
     assert!(!ok && text.contains("a.jpg"), "{text}");
+}
+
+#[test]
+fn remarks_in_a_pdf_are_found() {
+    let desk = Desk::new();
+    let plain = saved(pdf(b"BT /F1 9 Tf (Hello) Tj ET", |_, _| {}));
+    assert!(
+        desk.passes("a.pdf", &plain)
+            .contains("found nothing in 1 file.")
+    );
+    desk.stops("a.pdf", &marked("Text", "Is this true?"), "Comments");
+    desk.stops("a.pdf", &marked("Highlight", "Zoë: no"), "Comments");
+    desk.stops("a.pdf", &marked("Redact", ""), "Redaction that was never");
+    // A highlight without words, text typed on the page and a link say nothing hidden.
+    desk.passes("a.pdf", &marked("Highlight", ""));
+    desk.passes("a.pdf", &marked("FreeText", "Signed"));
+    desk.passes("a.pdf", &marked("Link", "Go to page 2"));
+}
+
+#[test]
+fn a_username_in_a_pdf_is_found_however_it_is_stored() {
+    let desk = Desk::new();
+    let expected = "Your username in a path";
+    // Split into pieces to adjust the gaps between letters, as most programs do.
+    let split = br"BT /F1 9 Tf [(C:\\Us) 20 (ers\\zo) -10 (fia\\dev)] TJ ET";
+    desk.stops("a.pdf", &saved(pdf(split, |_, _| {})), expected);
+    // Packed, and in UTF-16.
+    let mut packed = pdf(b"", |pdf, _| {
+        let words = text_string("Zoë: C:\\Users\\zofia\\report.docx");
+        pdf.add_object(dictionary! { "Title" => words });
+        let long = [b"/Users/zofia/dev ".as_slice(), &[b' '; 500]].concat();
+        pdf.add_object(Stream::new(dictionary! {}, long));
+    });
+    packed.compress();
+    let mut out = vec![];
+    let options = SaveOptions::builder()
+        .use_object_streams(true)
+        .use_xref_streams(true)
+        .build();
+    packed.save_with_options(&mut out, options).unwrap();
+    assert!(!out.windows(5).any(|w| w == b"zofia"));
+    desk.stops("a.pdf", &out, expected);
+}
+
+#[test]
+fn details_and_pictures_in_a_pdf_are_found() {
+    let desk = Desk::new();
+    let named = |name: &str| {
+        let mut pdf = pdf(b"", |_, _| {});
+        let info = pdf.add_object(dictionary! { "Author" => text_string(name) });
+        pdf.trailer.set("Info", info);
+        saved(pdf)
+    };
+    assert!(
+        desk.passes("a.pdf", &named("Zofia"))
+            .contains("Author name")
+    );
+    assert!(!desk.passes("a.pdf", &named(" ")).contains("Author name"));
+    let with = |entries: Dictionary, content: Vec<u8>| {
+        saved(pdf(b"", |pdf, _| {
+            pdf.add_object(Stream::new(entries, content));
+        }))
+    };
+    let xmp = |names: &str| {
+        let xml = format!("<x><dc:creator><rdf:Seq>{names}</rdf:Seq></dc:creator></x>");
+        with(dictionary! { "Type" => "Metadata" }, xml.into())
+    };
+    let text = desk.passes("a.pdf", &xmp("<rdf:li>Zofia</rdf:li>"));
+    assert!(text.contains("Author name"), "{text}");
+    assert!(!desk.passes("a.pdf", &xmp("<rdf:li/>")).contains("Author"));
+    let photo = jpeg(&exif(Some(51)));
+    let picture = |filter: Object| dictionary! { "Subtype" => "Image", "Filter" => filter };
+    let once = with(picture("DCTDecode".into()), photo.clone());
+    desk.stops("a.pdf", &once, "Location");
+    let hex: String = photo.iter().map(|b| format!("{b:02x}")).collect();
+    let both = vec!["ASCIIHexDecode".into(), "DCTDecode".into()];
+    let twice = with(picture(both.into()), hex.into());
+    desk.stops("a.pdf", &twice, "Location");
+    let attached = saved(pdf(b"", |pdf, _| {
+        pdf.add_object(dictionary! { "Type" => "Filespec", "EF" => dictionary! {} });
+    }));
+    assert!(desk.passes("a.pdf", &attached).contains("Attached file"));
+}
+
+#[test]
+fn a_pdf_that_can_only_be_read_in_part_says_so() {
+    let desk = Desk::new();
+    let unsure = "COULD NOT CHECK EVERYTHING";
+    let whole = marked("Text", "Is this true?");
+    desk.stops("a.pdf", &whole[..whole.len() / 3], unsure);
+    let odd = saved(pdf(b"", |pdf, _| {
+        pdf.add_object(Stream::new(dictionary! { "Filter" => "Unknown" }, vec![1]));
+    }));
+    desk.stops("a.pdf", &odd, unsure);
+    // What was found in the rest still counts.
+    let both = saved(pdf(b"", |pdf, _| {
+        pdf.add_object(Stream::new(dictionary! { "Filter" => "Unknown" }, vec![1]));
+        pdf.add_object(dictionary! { "Title" => text_string("C:\\Users\\zofia\\a") });
+    }));
+    desk.stops("a.pdf", &both, "Your username in a path");
+    desk.stops("a.pdf", &both, "NOT checked: ");
+}
+
+#[test]
+fn a_pdf_with_a_password_is_not_reported_as_fine() {
+    let locked = |password: &str| {
+        let mut pdf = pdf(b"", |pdf, page| {
+            pdf.trailer
+                .set("ID", vec![text_string("a"), text_string("b")]);
+            let mark = dictionary! {
+                "Subtype" => "Text", "Contents" => text_string("Is this true?"),
+                "Rect" => vec![0.into(), 0.into(), 9.into(), 9.into()],
+            };
+            page.set("Annots", vec![mark.into()]);
+        });
+        let version = lopdf::EncryptionVersion::V2 {
+            document: &pdf,
+            owner_password: "owner",
+            user_password: password,
+            key_length: 128,
+            permissions: lopdf::Permissions::all(),
+        };
+        let state = lopdf::EncryptionState::try_from(version).unwrap();
+        pdf.encrypt(&state).unwrap();
+        saved(pdf)
+    };
+    let desk = Desk::new();
+    desk.stops("a.pdf", &locked("secret"), "it has a password");
+    // Anyone can open this one. It only asks for a password before changes.
+    desk.stops("a.pdf", &locked(""), "Comments");
+}
+
+/// A PDF with one part of this size, shown on the page this many times.
+fn bomb(size: usize, shown: usize) -> Vec<u8> {
+    let mut pdf = pdf(b"", |pdf, page| {
+        let part = pdf.add_object(Stream::new(dictionary! {}, vec![b' '; size]));
+        page.set("Contents", vec![part.into(); shown]);
+    });
+    pdf.compress();
+    saved(pdf)
+}
+
+#[test]
+fn a_pdf_that_unpacks_to_something_enormous_is_refused() {
+    Desk::new().stops("a.pdf", &bomb(201 << 20, 1), "more than 200 MB");
+}
+
+#[test]
+fn a_pdf_that_shows_one_large_part_again_and_again_is_refused() {
+    Desk::new().stops("a.pdf", &bomb(30 << 20, 9), "more than 200 MB");
 }

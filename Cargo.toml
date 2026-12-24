@@ -1,6 +1,6 @@
 [package]
 name = "lastlook"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Finds what you did not mean to share, before you push or send it"
@@ -13,6 +13,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1.5.6"
 kamadak-exif = "0.6.2"
+lopdf = { version = "0.48.0", default-features = false }
 quick-xml = "0.43.0"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

@@ -6,7 +6,7 @@ use crate::{
     files::{self, Weight},
     git::{Change, Commit, Range, Repo},
     paths::{Hit, Matcher},
-    photos, secrets,
+    pdfs, photos, secrets,
 };
 use anyhow::Result;
 use std::{collections::HashSet, fs, path::PathBuf};
@@ -19,6 +19,7 @@ pub enum Kind {
     Secret,
     Photo,
     Document,
+    Pdf,
 }
 
 pub struct Finding {
@@ -255,11 +256,23 @@ impl Scan<'_> {
         let paths = Matcher::new(&config::usernames(self.personal))?;
         let mut opaque = vec![];
         self.repo.changes(range, |change| match change {
+            // Some PDFs have only plain characters, so Git shows them line by line. Read them whole.
+            Change::Added {
+                commit, file, blob, ..
+            } if file.to_lowercase().ends_with(".pdf") => {
+                if !opaque
+                    .last()
+                    .is_some_and(|(c, f, _)| c == commit && f == file)
+                {
+                    opaque.push((commit.to_string(), file.to_string(), blob.to_string()));
+                }
+            }
             Change::Added {
                 commit,
                 file,
                 line,
                 text,
+                ..
             } => {
                 add_path(
                     &paths,
@@ -297,7 +310,7 @@ impl Scan<'_> {
             }
         })?;
         if inside > 0 {
-            report.checked.push("photos and Office files");
+            report.checked.push("photos, PDFs and Office files");
         }
         for (n, what, how) in [
             (binary, "binary file", "searched for your username only"),
@@ -383,6 +396,7 @@ pub fn decode(content: &[u8]) -> Option<String> {
         String::from_utf16_lossy(&units)
     };
     match content {
+        _ if pdfs::is_pdf(content) => None,
         [0xff, 0xfe, rest @ ..] => Some(utf16(rest, u16::from_le_bytes)),
         [0xfe, 0xff, rest @ ..] => Some(utf16(rest, u16::from_be_bytes)),
         _ if !content.contains(&0) => Some(String::from_utf8_lossy(content).into_owned()),
@@ -405,19 +419,20 @@ fn add_hidden(
     content: &[u8],
     report: &mut Report,
 ) -> Look {
-    let found = match files::inspect(content, paths) {
-        None => {
-            add_binary(paths, commit, file, content, report);
-            return Look::Outside;
-        }
-        Some(Err(reason)) => {
-            report.unchecked.push(format!("{file} ({reason:#})"));
+    let Some((found, problem)) = files::inspect(content, paths) else {
+        add_binary(paths, commit, file, content, report);
+        return Look::Outside;
+    };
+    if let Some(reason) = &problem {
+        report.unchecked.push(format!("{file} ({reason:#})"));
+        if found.is_empty() {
             return Look::Failed;
         }
-        Some(Ok(found)) => found,
-    };
+    }
     let kind = if photos::is_photo(content) {
         Kind::Photo
+    } else if pdfs::is_pdf(content) {
+        Kind::Pdf
     } else {
         Kind::Document
     };
@@ -442,7 +457,7 @@ pub fn files(given: &[PathBuf], personal: &Personal) -> Result<(usize, Report)> 
     const MOST: u64 = 200 * 1024 * 1024;
     let paths = Matcher::new(&config::usernames(personal))?;
     let mut report = Report {
-        checked: vec!["file paths", "photos and Office files"],
+        checked: vec!["file paths", "photos, PDFs and Office files"],
         ..Report::default()
     };
     let mut left: Vec<_> = given
@@ -483,8 +498,7 @@ pub fn files(given: &[PathBuf], personal: &Personal) -> Result<(usize, Report)> 
                 continue;
             }
         };
-        let pdf = content.starts_with(b"%PDF");
-        if let Some(text) = decode(&content).filter(|_| !pdf) {
+        if let Some(text) = decode(&content) {
             looked += 1;
             for (number, line) in (1..).zip(text.lines()) {
                 add_path(
@@ -512,7 +526,7 @@ pub fn files(given: &[PathBuf], personal: &Personal) -> Result<(usize, Report)> 
     report.incomplete = !report.unchecked.is_empty();
     if others > 0 {
         report.unchecked.push(
-            crate::report::count(others, "other file") + " (not a photo, Office file or text)",
+            crate::report::count(others, "other file") + " (not a photo, PDF, Office file or text)",
         );
     }
     // There is nowhere to save an exception for a file outside a project.

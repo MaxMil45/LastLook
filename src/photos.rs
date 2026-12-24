@@ -5,6 +5,8 @@ use anyhow::{Context, Result, bail};
 use exif::{In, Reader, Tag, Value};
 use std::io::Cursor;
 
+pub const LOCATION: &str = "Location where a photo was taken";
+
 pub fn is_photo(content: &[u8]) -> bool {
     matches!(content, [0xff, 0xd8, 0xff, ..])
         || content.starts_with(PNG)
@@ -45,7 +47,7 @@ pub fn inspect(content: &[u8]) -> Result<Vec<Hidden>> {
     let xmp = |name: &str| filled(content, name);
     if real(field(Tag::GPSLatitude)) || real(field(Tag::GPSLongitude)) || xmp("exif:GPSLatitude") {
         found.push(Hidden {
-            what: "Location where a photo was taken",
+            what: LOCATION,
             weight: Weight::Stops,
         });
     }
@@ -69,7 +71,7 @@ pub fn inspect(content: &[u8]) -> Result<Vec<Hidden>> {
 }
 
 /// True when XMP, which is plain text inside the photo, has this property with a value.
-fn filled(content: &[u8], name: &str) -> bool {
+pub fn filled(content: &[u8], name: &str) -> bool {
     let name = name.as_bytes();
     content.windows(name.len()).enumerate().any(|(at, part)| {
         part == name

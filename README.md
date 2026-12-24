@@ -37,6 +37,7 @@ It runs by itself each time you `git push`. Your files are never sent anywhere.
 | **Email** | Commits that use an address you listed as personal | Warns |
 | **Photos** | The location, in JPEG, PNG, WebP, TIFF and HEIC. Also a saved name or camera serial number | Stops for a location, warns for the rest |
 | **Word, Excel, PowerPoint** | Tracked changes, comments, hidden text, your username in a path, and locations in pictures inside. Also author names, hidden sheets or slides, and speaker notes | Stops for the first group, warns for the second |
+| **PDFs** | Comments, redaction marks that were never applied, your username in a path, and locations in pictures inside. Also author names and attached files | Stops for the first group, warns for the second |
 | **Secrets** | Keys and tokens, found by [gitleaks](https://github.com/gitleaks/gitleaks) if you have it installed | Stops the push |
 
 It looks at every new commit, so something you added and then deleted is still caught. It also reads
@@ -104,9 +105,12 @@ With `require`, credits are welcome and you get a reminder when none of the new 
 - `git push --no-verify` skips it.
 - It does not see anything you write on GitHub itself, such as pull request descriptions, web edits and
   squash merges. Use `lastlook text` for descriptions.
-- It cannot look inside PDFs, videos, older `.doc` files or files with a password. In a push it searches
-  them only for your username, and skips files over 10 MB. The report says so.
-- Secrets are not looked for inside photos and Office files.
+- It cannot look inside videos, older `.doc` files or files with a password. In a push it searches them
+  only for your username, and skips files over 10 MB. The report says so.
+- In a PDF, it cannot tell that a black box covers text that is still there, or read words in a scanned
+  page. Earlier versions saved inside the file are only searched for your username, and only where they are
+  not compressed. It does not open attached files, but tells you they are there.
+- Secrets are not looked for inside photos, PDFs and Office files.
 
 ## Similar tools
 
