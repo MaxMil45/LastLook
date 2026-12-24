@@ -455,3 +455,28 @@ fn commits_from_another_remote_only_get_a_warning() {
     w.git(&["update-ref", "refs/remotes/upstream/main", "HEAD"]);
     assert!(w.accepted().contains("Warnings:"));
 }
+
+#[test]
+fn documents_are_checked_in_a_push() {
+    let w = World::new("");
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+    for (name, body) in [
+        ("[Content_Types].xml", "<T/>"),
+        ("word/document.xml", "<w:p xmlns:w='w'><w:ins/></w:p>"),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut zip, body.as_bytes()).unwrap();
+    }
+    w.commit("report.docx", zip.finish().unwrap().into_inner(), "report");
+    let text = w.refused("Tracked changes");
+    let id = text
+        .split("id ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert!(w.lastlook(&["allow", id, "--reason", "example"]).0);
+    assert!(w.accepted().contains("photos and Office files"));
+}

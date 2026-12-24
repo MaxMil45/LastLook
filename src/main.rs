@@ -1,9 +1,13 @@
 mod config;
 mod credit;
+mod documents;
+mod files;
 mod git;
 mod hooks;
 mod paths;
+mod photos;
 mod report;
+mod right_click;
 mod scan;
 mod secrets;
 
@@ -31,6 +35,24 @@ enum Task {
     },
     /// Check a pull request description or other text, from a file or typed in
     Text { file: Option<PathBuf> },
+    /// Look inside photos, Office files and text files, or everything in a folder
+    File {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Keep the window open until Enter is pressed
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Make copies of photos without the location, name and camera number
+    Clean {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Add LastLook to Send to, in the right-click menu in Windows
+    RightClick {
+        #[arg(long)]
+        remove: bool,
+    },
     /// Find your projects and check every push from them
     Setup {
         /// Folders to look in
@@ -109,6 +131,42 @@ fn run(task: Task) -> Result<bool> {
             new_projects,
             yes,
         } => setup(&folders, account, new_projects, yes),
+        Task::File { files, wait } => {
+            let result = look_inside(&files);
+            if wait {
+                if let Err(error) = &result {
+                    eprintln!("LastLook could not finish: {error:#}");
+                }
+                eprintln!("\nPress Enter to close.");
+                std::io::stdin().read_line(&mut String::new())?;
+            }
+            result
+        }
+        Task::Clean { files } => {
+            let mut done = true;
+            for file in &files {
+                match files::clean(file) {
+                    Ok(copy) => println!("Made {}", copy.display()),
+                    Err(error) => {
+                        done = false;
+                        eprintln!("{}: {error:#}", file.display());
+                    }
+                }
+            }
+            Ok(done)
+        }
+        Task::RightClick { remove: true } => {
+            right_click::remove()?;
+            println!("LastLook is removed from Send to.");
+            Ok(true)
+        }
+        Task::RightClick { remove: false } => {
+            right_click::add()?;
+            println!(
+                "Right-click any file, then choose Send to > LastLook. In Windows 11, look under Show more options."
+            );
+            Ok(true)
+        }
         Task::Install => {
             hooks::install(&here)?;
             println!("LastLook now checks every push from this project.");
@@ -173,6 +231,17 @@ fn message(repo: &Repo, text: &str, stopped: &'static str, subject: &str) -> Res
         );
     }
     Ok(!report.blocks())
+}
+
+fn look_inside(files: &[PathBuf]) -> Result<bool> {
+    let (looked, report) = scan::files(files, &config::personal()?)?;
+    let wording = Wording {
+        stopped: "FOUND",
+        subject: report::count(looked, "file"),
+        can_amend: true,
+    };
+    eprint!("{}", report::write(&report, &wording));
+    Ok(!report.blocks() && !report.incomplete)
 }
 
 fn check(repo: &Repo, all: bool) -> Result<bool> {
