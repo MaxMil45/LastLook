@@ -51,7 +51,11 @@ the push says what was not checked.
 
 ## Install
 
-There is no download yet. With [Rust](https://rustup.rs) installed:
+Download the file for Windows, Mac or Linux from the [latest release](https://github.com/MaxMil45/LastLook/releases/latest),
+unpack it, and put `lastlook` in a folder that is on your `PATH`. It is not signed, so Windows and Mac may warn
+you the first time. `checksums.txt` lets you check the file you got.
+
+Or, with [Rust](https://rustup.rs) installed:
 
 ```sh
 cargo install --git https://github.com/MaxMil45/LastLook
