@@ -195,6 +195,25 @@ With `require`, credits are welcome and you get a reminder when none of the new 
 
 See the [roadmap](ROADMAP.md).
 
+## How well it works on our test set
+
+We keep a made-up test set in `tests/labelled.rs` covering what this README claims to find,
+paired with hard look-alikes (such as `example.com` and noreply addresses, placeholder keys,
+hashes, UUIDs, version numbers, `/home/user`, lock files, and ordinary words that are also names).
+
+First run (with gitleaks installed): **found 53 of 54; 0 false alarms in 54** (1 miss: a personal
+email passed to `lastlook text` was not flagged).
+
+These cases were made up by us, so these numbers are **not** a promise about real-world use.
+On machines without gitleaks (including GitHub Actions), the 14 secret cases report
+`not tested here` instead of passing silently.
+
+To rerun:
+
+```sh
+cargo test --test labelled -- --nocapture
+```
+
 ## Similar tools
 
 - [Push Guard](https://github.com/Dragon-Lady/push-guard) also stops pushes that contain secrets or your
