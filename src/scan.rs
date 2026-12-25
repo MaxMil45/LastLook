@@ -431,13 +431,13 @@ fn email(emails: &Listed, commit: &str, place: &str, id: String) -> Finding {
 }
 
 /// Checks the names of files and folders, and mentions each only once.
-struct Named {
+pub(crate) struct Named {
     names: Names,
     seen: HashSet<(&'static str, String)>,
 }
 
 impl Named {
-    fn new(personal: &Personal) -> Result<Self> {
+    pub(crate) fn new(personal: &Personal) -> Result<Self> {
         Ok(Self {
             names: Names::new(&config::usernames(personal))?,
             seen: HashSet::new(),
@@ -445,7 +445,7 @@ impl Named {
     }
 
     /// `file` is the name that others will see, and `whole` also says where the file is kept.
-    fn add(&mut self, commit: &str, file: &str, whole: &str, report: &mut Report) {
+    pub(crate) fn add(&mut self, commit: &str, file: &str, whole: &str, report: &mut Report) {
         let name = self.names.find(file).map(|place| {
             let what = if place == file {
                 "Your username in a file name"
@@ -694,6 +694,20 @@ pub fn text(text: &str, policy: &Policy, personal: &Personal) -> Result<Report> 
                 id: String::new(),
             });
         }
+        add_path(&paths, "", &place, "", line.as_bytes(), &mut report);
+    }
+    Ok(report)
+}
+
+/// Checks file content without AI credit, matching `Scan::lines` on a normal push.
+pub(crate) fn file_text(text: &str, personal: &Personal) -> Result<Report> {
+    let paths = Matcher::new(&config::usernames(personal))?;
+    let mut report = Report {
+        checked: vec!["file paths"],
+        ..Report::default()
+    };
+    for (number, line) in (1..).zip(text.lines()) {
+        let place = format!("line {number}");
         add_path(&paths, "", &place, "", line.as_bytes(), &mut report);
     }
     Ok(report)

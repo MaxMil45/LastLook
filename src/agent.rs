@@ -62,6 +62,11 @@ const GITHUB_MCP_TOOLS: &[&str] = &[
     "add_reply_to_pull_request_comment",
     "pull_request_review_write",
     "create_pull_request_review",
+    "create_or_update_file",
+    "push_files",
+    "delete_file",
+    "merge_pull_request",
+    "enable_pull_request_auto_merge",
 ];
 
 fn split_mcp_tool(tool_name: &str) -> Option<(&str, &str)> {
@@ -103,7 +108,14 @@ pub fn run() {
     std::panic::set_hook(Box::new(|_| {}));
 
     let mut raw = Vec::new();
-    if io::stdin().take(MAX_STDIN).read_to_end(&mut raw).is_err() || raw.is_empty() {
+    let limit = MAX_STDIN.saturating_add(1);
+    if io::stdin().take(limit).read_to_end(&mut raw).is_err() || raw.is_empty() {
+        return;
+    }
+    if raw.len() as u64 > MAX_STDIN {
+        if let Some(output) = oversized_stdin_fallback(&raw) {
+            println!("{output}");
+        }
         return;
     }
 
@@ -116,6 +128,66 @@ pub fn run() {
             }
         }
     }
+}
+
+fn oversized_stdin_fallback(raw: &[u8]) -> Option<String> {
+    let prefix = &raw[..raw.len().min(64 * 1024)];
+    let tool = extract_json_string_field(prefix, "tool_name")?;
+    if split_mcp_tool(&tool).is_some() {
+        return Some(notice_json(
+            "LastLook did not check this GitHub MCP tool call because the hook input exceeded 16 MB.",
+        ));
+    }
+    if matches!(tool.as_str(), "Bash" | "PowerShell")
+        && let Ok(text) = std::str::from_utf8(prefix)
+        && contains_gh_token(text)
+    {
+        return Some(notice_json(
+            "LastLook did not check this gh command because the hook input exceeded 16 MB.",
+        ));
+    }
+    None
+}
+
+fn extract_json_string_field(bytes: &[u8], key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let needle_bytes = needle.as_bytes();
+    let mut i = 0;
+    while i + needle_bytes.len() <= bytes.len() {
+        if &bytes[i..i + needle_bytes.len()] == needle_bytes {
+            let mut j = i + needle_bytes.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) != Some(&b':') {
+                i += 1;
+                continue;
+            }
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) != Some(&b'"') {
+                return None;
+            }
+            let start = j + 1;
+            let mut end = start;
+            while end < bytes.len() {
+                match bytes[end] {
+                    b'\\' => return None,
+                    b'"' => {
+                        return std::str::from_utf8(&bytes[start..end])
+                            .ok()
+                            .map(String::from);
+                    }
+                    _ => end += 1,
+                }
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
 }
 
 fn panic_fallback(raw: &[u8]) -> Option<String> {
@@ -203,15 +275,41 @@ fn evaluate_targets(targets: Vec<GhTarget>, subject: &str) -> Option<String> {
     let mut blocking: Vec<Finding> = Vec::new();
     let mut warnings: Vec<Finding> = Vec::new();
     let mut unchecked: Vec<String> = Vec::new();
+    let mut named: Option<scan::Named> = None;
 
     for target in targets {
         unchecked.extend(target.unchecked);
-        if target.texts.is_empty() {
+        if target.texts.is_empty() && target.file_paths.is_empty() {
             continue;
+        }
+        if !target.file_paths.is_empty() {
+            if named.is_none() {
+                named = scan::Named::new(&personal).ok();
+            }
+            if let Some(named) = &mut named {
+                let mut name_report = scan::Report::default();
+                for path in &target.file_paths {
+                    named.add("", path, path, &mut name_report);
+                }
+                for finding in name_report.findings {
+                    if finding.blocks {
+                        blocking.push(finding);
+                    } else {
+                        warnings.push(finding);
+                    }
+                }
+            } else {
+                unchecked.push("file names could not be checked".into());
+            }
         }
         let policy = target_policy(&personal, target.cwd.as_deref(), target.repo.as_deref());
         for text_item in target.texts {
-            let Ok(mut report) = scan::text(&text_item.text, &policy, &personal) else {
+            let scanned = if text_item.is_file {
+                scan::file_text(&text_item.text, &personal)
+            } else {
+                scan::text(&text_item.text, &policy, &personal)
+            };
+            let Ok(mut report) = scanned else {
                 unchecked.push(format!("{} could not be scanned", text_item.label));
                 continue;
             };
@@ -219,7 +317,13 @@ fn evaluate_targets(targets: Vec<GhTarget>, subject: &str) -> Option<String> {
             // `scan::text`, so `commit-msg` is never stricter than `pre-push`.
             if let Some(emails) = &emails {
                 for (number, line) in (1..).zip(text_item.text.lines()) {
-                    if emails.find(line.as_bytes()) {
+                    let found = if text_item.is_file {
+                        emails
+                            .find_in_line(text_item.file.as_deref().unwrap_or(""), line.as_bytes())
+                    } else {
+                        emails.find(line.as_bytes())
+                    };
+                    if found {
                         report.findings.push(Finding {
                             kind: Kind::Email,
                             blocks: emails.weight == Weight::Stops,
@@ -283,68 +387,349 @@ fn extract_mcp_target(
         cwd: Some(clean_path(base_cwd)),
         repo,
         texts: Vec::new(),
+        file_paths: Vec::new(),
         unchecked: Vec::new(),
     };
 
-    let has_title = matches!(
-        tool,
-        "create_pull_request"
-            | "update_pull_request"
-            | "create_issue"
-            | "update_issue"
-            | "issue_write"
-    );
-    if has_title && let Some(val) = map.get("title") {
-        match val.as_str() {
-            Some(s) if !s.is_empty() => target.texts.push(TextItem {
-                label: "title".into(),
-                text: s.to_string(),
-            }),
-            Some(_) => {}
-            None if !val.is_null() => target.unchecked.push("title was not text".into()),
-            None => {}
+    match tool {
+        "create_or_update_file" => {
+            let file_path = check_mcp_file_path(map.get("path"), "path", &mut target);
+            check_mcp_text_field(map, "message", Some("commit message"), tool, &mut target);
+            let label = file_path.as_deref().unwrap_or("content");
+            match map.get("content") {
+                Some(val) if !val.is_null() => check_mcp_file_content(
+                    label,
+                    file_path.as_deref(),
+                    val,
+                    None,
+                    map.get("encoding"),
+                    &mut target,
+                ),
+                _ => target
+                    .unchecked
+                    .push(format!("{tool} had no readable content")),
+            }
         }
-    }
-
-    if let Some(val) = map.get("body") {
-        match val.as_str() {
-            Some(s) if !s.is_empty() => target.texts.push(TextItem {
-                label: "body".into(),
-                text: s.to_string(),
-            }),
-            Some(_) => {}
-            None if !val.is_null() => target.unchecked.push("body was not text".into()),
-            None => {}
+        "push_files" => {
+            check_mcp_text_field(map, "message", Some("commit message"), tool, &mut target);
+            match map.get("files").and_then(Value::as_array) {
+                Some(files) => {
+                    for (idx, item) in files.iter().enumerate() {
+                        let num = idx + 1;
+                        let Some(obj) = item.as_object() else {
+                            target
+                                .unchecked
+                                .push(format!("files[{num}] was not an object"));
+                            continue;
+                        };
+                        let path_field = format!("files[{num}].path");
+                        let file_path =
+                            check_mcp_file_path(obj.get("path"), &path_field, &mut target);
+                        let label = file_path
+                            .clone()
+                            .unwrap_or_else(|| format!("files[{num}].content"));
+                        match obj.get("content") {
+                            Some(val) if !val.is_null() => check_mcp_file_content(
+                                &label,
+                                file_path.as_deref(),
+                                val,
+                                obj.get("encoding"),
+                                map.get("encoding"),
+                                &mut target,
+                            ),
+                            _ => target
+                                .unchecked
+                                .push(format!("{label} had no readable content")),
+                        }
+                    }
+                }
+                None => target
+                    .unchecked
+                    .push(format!("{tool} had no readable files list")),
+            }
         }
-    } else if matches!(
-        tool,
-        "add_issue_comment" | "add_comment_to_pending_review" | "add_reply_to_pull_request_comment"
-    ) {
-        target
-            .unchecked
-            .push(format!("{tool} had no readable body text"));
-    }
+        "delete_file" => {
+            // Deleting a file does not introduce a new file name (matching git.rs),
+            // so only the commit message is checked.
+            check_mcp_text_field(map, "message", Some("commit message"), tool, &mut target);
+        }
+        "merge_pull_request" | "enable_pull_request_auto_merge" => {
+            check_mcp_text_field(map, "commit_title", None, tool, &mut target);
+            check_mcp_text_field(map, "commit_message", None, tool, &mut target);
+        }
+        _ => {
+            let has_title = matches!(
+                tool,
+                "create_pull_request"
+                    | "update_pull_request"
+                    | "create_issue"
+                    | "update_issue"
+                    | "issue_write"
+            );
+            if has_title {
+                check_mcp_text_field(map, "title", None, tool, &mut target);
+            }
 
-    if tool == "create_pull_request_review"
-        && let Some(comments) = map.get("comments").and_then(Value::as_array)
-    {
-        for (idx, comment) in comments.iter().enumerate() {
-            if let Some(body) = comment.get("body").and_then(Value::as_str)
-                && !body.is_empty()
+            let missing_body = matches!(
+                tool,
+                "add_issue_comment"
+                    | "add_comment_to_pending_review"
+                    | "add_reply_to_pull_request_comment"
+            )
+            .then_some("body text");
+            check_mcp_text_field(map, "body", missing_body, tool, &mut target);
+
+            if tool == "create_pull_request_review"
+                && let Some(comments) = map.get("comments").and_then(Value::as_array)
             {
-                target.texts.push(TextItem {
-                    label: format!("comments[{}].body", idx + 1),
-                    text: body.to_string(),
-                });
+                for (idx, comment) in comments.iter().enumerate() {
+                    if let Some(body) = comment.get("body").and_then(Value::as_str)
+                        && !body.is_empty()
+                    {
+                        target.texts.push(TextItem::plain(
+                            format!("comments[{}].body", idx + 1),
+                            body.to_string(),
+                        ));
+                    }
+                }
             }
         }
     }
 
-    if target.texts.is_empty() && target.unchecked.is_empty() {
+    if target.texts.is_empty() && target.file_paths.is_empty() && target.unchecked.is_empty() {
         None
     } else {
         Some(target)
     }
+}
+
+fn check_mcp_text_field(
+    map: &serde_json::Map<String, Value>,
+    field: &str,
+    required_label: Option<&str>,
+    tool: &str,
+    target: &mut GhTarget,
+) {
+    match map.get(field) {
+        Some(val) => match val.as_str() {
+            Some(s) if !s.is_empty() => {
+                target
+                    .texts
+                    .push(TextItem::plain(field.to_string(), s.to_string()));
+            }
+            Some(_) => {}
+            None if !val.is_null() => target.unchecked.push(format!("{field} was not text")),
+            None => {}
+        },
+        None => {
+            if let Some(what) = required_label {
+                target
+                    .unchecked
+                    .push(format!("{tool} had no readable {what}"));
+            }
+        }
+    }
+}
+
+fn check_mcp_file_path(val: Option<&Value>, label: &str, target: &mut GhTarget) -> Option<String> {
+    let val = val?;
+    match val.as_str() {
+        Some(p) if !p.is_empty() => {
+            let norm = p.replace('\\', "/");
+            target.file_paths.push(norm.clone());
+            Some(norm)
+        }
+        Some(_) => None,
+        None if !val.is_null() => {
+            target.unchecked.push(format!("{label} was not text"));
+            None
+        }
+        None => None,
+    }
+}
+
+fn check_mcp_file_content(
+    label: &str,
+    file_path: Option<&str>,
+    val: &Value,
+    item_encoding: Option<&Value>,
+    top_encoding: Option<&Value>,
+    target: &mut GhTarget,
+) {
+    if let Some(enc_val) = item_encoding.or(top_encoding)
+        && !enc_val.is_null()
+    {
+        match enc_val.as_str() {
+            Some(enc) => {
+                let lower = enc.trim().to_ascii_lowercase();
+                if !lower.is_empty()
+                    && !matches!(
+                        lower.as_str(),
+                        "utf-8" | "utf8" | "text" | "plain" | "text/plain"
+                    )
+                {
+                    let shown = sanitize_encoding_label(&lower);
+                    target.unchecked.push(format!(
+                        "{label} uses {shown} encoding, which LastLook did not decode"
+                    ));
+                    return;
+                }
+            }
+            None => {
+                target.unchecked.push(format!(
+                    "{label} has a non-text encoding field, which LastLook did not check"
+                ));
+                return;
+            }
+        }
+    }
+
+    match val {
+        Value::String(s) => {
+            if s.len() as u64 > MAX_FILE {
+                target
+                    .unchecked
+                    .push(format!("{label} is over 10 MB and was skipped"));
+                return;
+            }
+            if s.is_empty() {
+                return;
+            }
+            if s.contains('\0') {
+                target.unchecked.push(format!(
+                    "{label} contains null bytes (binary or UTF-16), which LastLook did not decode"
+                ));
+            } else if looks_encoded_base64(s) {
+                target.unchecked.push(format!(
+                    "{label} looks like base64-encoded data, which LastLook did not decode"
+                ));
+                return;
+            } else if has_base64_data_url(s) {
+                target.unchecked.push(format!(
+                    "{label} contains base64-encoded data, which LastLook did not decode"
+                ));
+            }
+            target.texts.push(TextItem {
+                label: label.to_string(),
+                text: s.clone(),
+                file: file_path.map(str::to_string),
+                is_file: true,
+            });
+        }
+        Value::Null => {}
+        _ => target.unchecked.push(format!("{label} was not text")),
+    }
+}
+
+fn sanitize_encoding_label(enc: &str) -> &str {
+    if enc.len() <= 24
+        && enc
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/'))
+    {
+        enc
+    } else {
+        "an unsupported"
+    }
+}
+
+fn looks_encoded_base64(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.len() < 24 {
+        return false;
+    }
+    let mut data_len = 0usize;
+    let mut pad = 0usize;
+    let mut seen_pad = false;
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut has_non_hex = false;
+    let mut has_std_sep = false;
+    let mut has_url_sep = false;
+    for b in trimmed.bytes() {
+        match b {
+            b'\r' | b'\n' => {}
+            b'=' => {
+                seen_pad = true;
+                pad += 1;
+                if pad > 2 {
+                    return false;
+                }
+            }
+            b'A'..=b'Z' => {
+                if seen_pad {
+                    return false;
+                }
+                has_upper = true;
+                if b > b'F' {
+                    has_non_hex = true;
+                }
+                data_len += 1;
+            }
+            b'a'..=b'z' => {
+                if seen_pad {
+                    return false;
+                }
+                has_lower = true;
+                if b > b'f' {
+                    has_non_hex = true;
+                }
+                data_len += 1;
+            }
+            b'0'..=b'9' => {
+                if seen_pad {
+                    return false;
+                }
+                data_len += 1;
+            }
+            b'+' | b'/' => {
+                if seen_pad {
+                    return false;
+                }
+                has_non_hex = true;
+                has_std_sep = true;
+                data_len += 1;
+            }
+            b'-' | b'_' => {
+                if seen_pad {
+                    return false;
+                }
+                has_non_hex = true;
+                has_url_sep = true;
+                data_len += 1;
+            }
+            _ => return false,
+        }
+    }
+    let total = data_len + pad;
+    if total < 24 || !has_non_hex || (has_std_sep && has_url_sep) {
+        return false;
+    }
+    if pad > 0 {
+        return total.is_multiple_of(4) && (has_upper || has_lower);
+    }
+    total >= 64 && total.is_multiple_of(4) && has_upper && has_lower && !has_url_sep
+}
+
+fn has_base64_data_url(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let needle = b";base64,";
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if bytes[i] == b';' && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            let back = i.saturating_sub(64);
+            let prefix = &bytes[back..i];
+            if let Some(pos) = prefix
+                .windows(5)
+                .rposition(|w| w.eq_ignore_ascii_case(b"data:"))
+                && !prefix[pos..].iter().any(|b| b.is_ascii_whitespace())
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn target_policy(
@@ -586,12 +971,28 @@ fn path_key(path: &Path) -> String {
 struct TextItem {
     label: String,
     text: String,
+    /// Repository file path when checking file content, so email rules match `scan.rs`.
+    file: Option<String>,
+    /// True for file contents (even when `file` is missing), so AI credit is not flagged.
+    is_file: bool,
+}
+
+impl TextItem {
+    fn plain(label: String, text: String) -> Self {
+        Self {
+            label,
+            text,
+            file: None,
+            is_file: false,
+        }
+    }
 }
 
 struct GhTarget {
     cwd: Option<PathBuf>,
     repo: Option<String>,
     texts: Vec<TextItem>,
+    file_paths: Vec<String>,
     unchecked: Vec<String>,
 }
 
@@ -696,6 +1097,7 @@ fn walk_commands(
                             cwd: state.cwd.clone(),
                             repo: None,
                             texts: Vec::new(),
+                            file_paths: Vec::new(),
                             unchecked: vec![
                                 "a shell wrapper command uses dynamic text that mentions gh, which LastLook does not expand"
                                     .into(),
@@ -1855,6 +2257,7 @@ fn inspect_xargs_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
             cwd: state.cwd.clone(),
             repo: None,
             texts: Vec::new(),
+            file_paths: Vec::new(),
             unchecked: vec![note],
         }),
     }
@@ -1943,6 +2346,7 @@ fn inspect_gh_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
         cwd: state.cwd.clone(),
         repo: None,
         texts: Vec::new(),
+        file_paths: Vec::new(),
         unchecked: Vec::new(),
     };
 
@@ -2168,10 +2572,9 @@ fn push_inline_value(flag: &str, val: Option<FlagValue<'_>>, target: &mut GhTarg
         return;
     };
     if !val.text.is_empty() {
-        target.texts.push(TextItem {
-            label: flag.to_string(),
-            text: val.text.to_string(),
-        });
+        target
+            .texts
+            .push(TextItem::plain(flag.to_string(), val.text.to_string()));
     }
     if val.dynamic {
         target.unchecked.push(format!(
@@ -2226,10 +2629,9 @@ fn push_stdin(
                 } else {
                     text.clone()
                 };
-                target.texts.push(TextItem {
-                    label: (*label).to_string(),
-                    text,
-                });
+                target
+                    .texts
+                    .push(TextItem::plain((*label).to_string(), text));
             }
             if *dynamic {
                 target.unchecked.push(format!(
@@ -2296,10 +2698,9 @@ fn read_and_push_file(
                     } else {
                         text.clone()
                     };
-                    target.texts.push(TextItem {
-                        label: raw_path.to_string(),
-                        text,
-                    });
+                    target
+                        .texts
+                        .push(TextItem::plain(raw_path.to_string(), text));
                 }
                 if *dynamic {
                     target.unchecked.push(format!(
@@ -2319,10 +2720,9 @@ fn read_and_push_file(
                     } else {
                         decoded
                     };
-                    target.texts.push(TextItem {
-                        label: raw_path.to_string(),
-                        text,
-                    });
+                    target
+                        .texts
+                        .push(TextItem::plain(raw_path.to_string(), text));
                 }
                 Err(why) => {
                     target.unchecked.push(format!(
@@ -2349,10 +2749,9 @@ fn read_and_push_file(
     } else {
         decoded
     };
-    target.texts.push(TextItem {
-        label: raw_path.to_string(),
-        text,
-    });
+    target
+        .texts
+        .push(TextItem::plain(raw_path.to_string(), text));
 }
 
 fn extract_json_strings(raw: &str) -> Option<String> {
@@ -2814,10 +3213,9 @@ fn extract_api(
             continue;
         }
         if !value_text.is_empty() {
-            target.texts.push(TextItem {
-                label: label.clone(),
-                text: value_text.to_string(),
-            });
+            target
+                .texts
+                .push(TextItem::plain(label.clone(), value_text.to_string()));
         }
         if val.dynamic {
             target.unchecked.push(format!(
@@ -2831,7 +3229,7 @@ fn extract_api(
 
 #[cfg(test)]
 mod tests {
-    use super::panic_fallback;
+    use super::{oversized_stdin_fallback, panic_fallback};
 
     #[test]
     fn caught_panic_reports_not_checked_when_command_mentions_gh() {
@@ -2842,5 +3240,16 @@ mod tests {
 
         let without_gh = br#"{"tool_name":"Bash","tool_input":{"command":"cargo test"}}"#;
         assert!(panic_fallback(without_gh).is_none());
+    }
+
+    #[test]
+    fn oversized_stdin_reports_not_checked_for_mcp_and_gh() {
+        let mcp = br#"{"tool_name":"mcp__github__push_files","tool_input":{"files":[{"content":"x"#;
+        let out = oversized_stdin_fallback(mcp).expect("should report not checked");
+        assert!(out.contains("16 MB"), "{out}");
+        assert!(!out.contains("\"deny\""), "{out}");
+
+        let read_tool = br#"{"tool_name":"mcp__github__get_file_contents","tool_input":{}"#;
+        assert!(oversized_stdin_fallback(read_tool).is_none());
     }
 }

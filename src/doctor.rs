@@ -68,7 +68,16 @@ pub fn run(folders: &[PathBuf]) -> Result<bool> {
     }
     match claude::status() {
         claude::Status::Active => {
-            visit.good("Claude Code checks gh commands before publishing");
+            visit.good("Claude Code checks gh commands and GitHub MCP tools before publishing");
+        }
+        claude::Status::Outdated { matcher, args } => {
+            visit.optional(
+                &format!(
+                    "Claude Code hook has an older {} than this version installs",
+                    claude::describe_outdated(matcher, args)
+                ),
+                "Run: lastlook claude --remove --yes, then: lastlook claude --yes",
+            );
         }
         claude::Status::Broken => {
             visit.optional(
@@ -78,7 +87,7 @@ pub fn run(folders: &[PathBuf]) -> Result<bool> {
         }
         claude::Status::Off => {
             visit.optional(
-                "Claude Code is not set to check gh commands before publishing",
+                "Claude Code is not set to check gh commands and GitHub MCP tools before publishing",
                 "Run: lastlook claude",
             );
         }

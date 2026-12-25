@@ -14,11 +14,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MATCHER: &str = "^(Bash|PowerShell|mcp__.*__(create_pull_request|update_pull_request|create_issue|update_issue|issue_write|add_issue_comment|add_comment_to_pending_review|add_reply_to_pull_request_comment|pull_request_review_write|create_pull_request_review))$";
+const MATCHER: &str = "^(Bash|PowerShell|mcp__.*__(create_pull_request|update_pull_request|create_issue|update_issue|issue_write|add_issue_comment|add_comment_to_pending_review|add_reply_to_pull_request_comment|pull_request_review_write|create_pull_request_review|create_or_update_file|push_files|delete_file|merge_pull_request|enable_pull_request_auto_merge))$";
+const ARGS: &[&str] = &["hook", "agent"];
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Status {
     Active,
+    Outdated { matcher: bool, args: bool },
     Broken,
     Off,
 }
@@ -47,6 +49,10 @@ pub fn status() -> Status {
     let Ok(value) = serde_json::from_str::<Value>(&raw) else {
         return Status::Off;
     };
+    status_in(&value)
+}
+
+fn status_in(value: &Value) -> Status {
     let Some(groups) = value
         .get("hooks")
         .and_then(|h| h.get("PreToolUse"))
@@ -55,7 +61,9 @@ pub fn status() -> Status {
         return Status::Off;
     };
     let mut found = false;
+    let mut outdated: Option<(bool, bool)> = None;
     for group in groups {
+        let matcher_ok = group.get("matcher").and_then(Value::as_str) == Some(MATCHER);
         let Some(handlers) = group.get("hooks").and_then(Value::as_array) else {
             continue;
         };
@@ -63,12 +71,33 @@ pub fn status() -> Status {
             if is_our_handler(handler) {
                 found = true;
                 if handler_works(handler) {
-                    return Status::Active;
+                    let args_ok = handler_args_current(handler);
+                    if matcher_ok && args_ok {
+                        return Status::Active;
+                    }
+                    let state = (!matcher_ok, !args_ok);
+                    // Prefer reporting the first working entry, unless a later one has fewer gaps.
+                    outdated = Some(match outdated {
+                        None => state,
+                        Some((m, a))
+                            if usize::from(state.0) + usize::from(state.1)
+                                < usize::from(m) + usize::from(a) =>
+                        {
+                            state
+                        }
+                        Some(prev) => prev,
+                    });
                 }
             }
         }
     }
-    if found { Status::Broken } else { Status::Off }
+    if let Some((matcher, args)) = outdated {
+        Status::Outdated { matcher, args }
+    } else if found {
+        Status::Broken
+    } else {
+        Status::Off
+    }
 }
 
 /// Turns the Claude Code hook on or off. Previews the change unless `yes` is true.
@@ -91,10 +120,33 @@ pub fn run(remove: bool, yes: bool) -> Result<bool> {
         && let Ok(parsed) = serde_json::from_str::<Value>(raw)
         && has_our_hook(&parsed)
     {
-        println!(
-            "LastLook is already set to check Claude Code's gh commands in {}.",
-            path.display()
-        );
+        match status_in(&parsed) {
+            Status::Outdated { matcher, args } => {
+                println!(
+                    "LastLook's Claude Code hook in {} has an older {}.",
+                    path.display(),
+                    describe_outdated(matcher, args)
+                );
+                println!(
+                    "To update it, run: lastlook claude --remove --yes, then: lastlook claude --yes"
+                );
+            }
+            Status::Broken => {
+                println!(
+                    "LastLook's Claude Code hook in {} points to LastLook where it no longer is.",
+                    path.display()
+                );
+                println!(
+                    "To fix it, run: lastlook claude --remove --yes, then: lastlook claude --yes"
+                );
+            }
+            _ => {
+                println!(
+                    "LastLook is already set to check Claude Code's gh commands and GitHub MCP tools in {}.",
+                    path.display()
+                );
+            }
+        }
         return Ok(true);
     }
 
@@ -115,7 +167,7 @@ pub fn run(remove: bool, yes: bool) -> Result<bool> {
 
     if !yes {
         println!(
-            "LastLook would {} {} to check Claude Code's gh commands before they publish text:",
+            "LastLook would {} {} to check Claude Code's gh commands and GitHub MCP tools before they publish text:",
             if existing.is_some() {
                 "update"
             } else {
@@ -135,7 +187,7 @@ pub fn run(remove: bool, yes: bool) -> Result<bool> {
     }
     fs::write(&path, updated).with_context(|| format!("could not write {}", path.display()))?;
     println!(
-        "LastLook now checks Claude Code's gh commands before they publish text (in {}).",
+        "LastLook now checks Claude Code's gh commands and GitHub MCP tools before they publish text (in {}).",
         path.display()
     );
     println!("To turn it off: lastlook claude --remove --yes");
@@ -197,6 +249,15 @@ fn run_remove(path: &Path, yes: bool) -> Result<bool> {
     Ok(true)
 }
 
+pub fn describe_outdated(matcher: bool, args: bool) -> &'static str {
+    match (matcher, args) {
+        (true, true) => "matcher and arguments",
+        (true, false) => "matcher",
+        (false, true) => "arguments",
+        (false, false) => "setup",
+    }
+}
+
 fn hook_group_json(exe: &str) -> String {
     let group = json!({
         "matcher": MATCHER,
@@ -204,7 +265,7 @@ fn hook_group_json(exe: &str) -> String {
             {
                 "type": "command",
                 "command": exe,
-                "args": ["hook", "agent"]
+                "args": ARGS
             }
         ]
     });
@@ -234,13 +295,26 @@ fn is_our_handler(handler: &Value) -> bool {
         return false;
     };
     if let Some(args) = handler.get("args").and_then(Value::as_array) {
-        let is_hook_agent = args.len() == 2
+        let is_hook_agent = args.len() >= 2
             && args[0].as_str() == Some("hook")
             && args[1].as_str() == Some("agent");
         return is_hook_agent && is_lastlook_exe(cmd);
     }
     // Also recognise a manually pasted shell-form command.
     cmd.to_lowercase().contains("lastlook") && cmd.contains("hook agent")
+}
+
+fn handler_args_current(handler: &Value) -> bool {
+    handler
+        .get("args")
+        .and_then(Value::as_array)
+        .is_some_and(|args| {
+            args.len() == ARGS.len()
+                && args
+                    .iter()
+                    .zip(ARGS)
+                    .all(|(got, want)| got.as_str() == Some(*want))
+        })
 }
 
 fn handler_works(handler: &Value) -> bool {

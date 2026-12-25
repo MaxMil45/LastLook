@@ -1203,3 +1203,766 @@ fn github_mcp_tools_are_checked_and_matcher_covers_them() {
     assert_eq!(code, 0);
     assert!(stdout.to_lowercase().contains("not check"), "{stdout}");
 }
+
+#[test]
+fn ai_credit_is_allowed_in_mcp_file_contents_but_blocked_in_messages() {
+    let s = Sandbox::own_repo("");
+
+    // Same credit line in file contents (normal file, missing path, push_files, symlink)
+    // stays silent, matching `git push`.
+    for (tool, input) in [
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": "README.md",
+                "branch": "main",
+                "message": "Document trailer format",
+                "content": format!("Example trailer:\n{CREDIT}\n")
+            }),
+        ),
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "branch": "main",
+                "message": "Add fixture",
+                "content": format!("{CREDIT}\n")
+            }),
+        ),
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": "docs-link",
+                "branch": "main",
+                "message": "Update link",
+                "allow_symlink_write": true,
+                "content": CREDIT
+            }),
+        ),
+        (
+            "mcp__github__push_files",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "branch": "main",
+                "message": "Add tests",
+                "files": [
+                    {"path": "tests/fixture.txt", "content": format!("{CREDIT}\n")},
+                    {"content": format!("{CREDIT}\n")}
+                ]
+            }),
+        ),
+    ] {
+        let (code, stdout, stderr) = s.hook_tool(tool, input);
+        assert_eq!(code, 0, "{tool} stderr: {stderr}");
+        assert!(
+            stdout.is_empty(),
+            "{tool} must allow credit in file content: {stdout}"
+        );
+    }
+
+    // A path leak in file content still blocks, without reporting the credit line.
+    let (code, stdout, stderr) = s.hook_tool(
+        "mcp__github__create_or_update_file",
+        serde_json::json!({
+            "owner": "zofia",
+            "repo": "work",
+            "path": "notes.md",
+            "branch": "main",
+            "message": "Add notes",
+            "content": format!("{CREDIT}\nSee /home/zofia/dev\n")
+        }),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let json: Value = serde_json::from_str(&stdout).unwrap();
+    let reason = json["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert_eq!(json["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(reason.contains("username in a path"), "{reason}");
+    assert!(!reason.contains("credited"), "{reason}");
+
+    // The exact same credit line in commit or merge messages still blocks.
+    for (tool, input) in [
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": "README.md",
+                "branch": "main",
+                "message": format!("Update README\n\n{CREDIT}"),
+                "content": "Clean.\n"
+            }),
+        ),
+        (
+            "mcp__github__push_files",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "branch": "main",
+                "message": format!("Push files\n\n{CREDIT}"),
+                "files": [{"path": "a.txt", "content": "Clean.\n"}]
+            }),
+        ),
+        (
+            "mcp__github__delete_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "branch": "main",
+                "path": "old.txt",
+                "message": format!("Delete old file\n\n{CREDIT}")
+            }),
+        ),
+        (
+            "mcp__github__merge_pull_request",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "pullNumber": 5,
+                "commit_message": CREDIT
+            }),
+        ),
+    ] {
+        let (code, stdout, stderr) = s.hook_tool(tool, input);
+        assert_eq!(code, 0, "{tool} stderr: {stderr}");
+        let json: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            json["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{tool}: {json}"
+        );
+        assert!(
+            json["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap()
+                .contains("Claude is credited"),
+            "{tool}: {json}"
+        );
+    }
+}
+
+#[test]
+fn github_mcp_file_push_and_merge_tools_are_checked() {
+    let s = Sandbox::own_repo("emails = [\"zofia@example.com\"]\nemail = \"block\"\n");
+
+    // Installed settings matcher includes file-push, delete, and merge tools.
+    assert!(s.lastlook(&["claude", "--yes"]).0);
+    let settings = fs::read_to_string(s.claude_dir.join("settings.json")).unwrap();
+    let parsed: Value = serde_json::from_str(&settings).unwrap();
+    let matcher = parsed["hooks"]["PreToolUse"][0]["matcher"]
+        .as_str()
+        .unwrap();
+    for tool in [
+        "create_or_update_file",
+        "push_files",
+        "delete_file",
+        "merge_pull_request",
+        "enable_pull_request_auto_merge",
+    ] {
+        assert!(matcher.contains(tool), "{tool} missing from {matcher}");
+    }
+
+    // Blocking findings in content, commit messages, symlink target, and merge messages.
+    for (tool, input, needle) in [
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": "notes.md",
+                "branch": "main",
+                "message": "Update notes",
+                "content": "See /home/zofia/dev\n"
+            }),
+            "username in a path",
+        ),
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": "notes.md",
+                "branch": "main",
+                "message": format!("Update notes\n\n{CREDIT}"),
+                "content": "Clean text.\n"
+            }),
+            "Claude is credited",
+        ),
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": "link-to-docs",
+                "branch": "main",
+                "message": "Update symlink",
+                "allow_symlink_write": true,
+                "content": "/home/zofia/private/docs"
+            }),
+            "username in a path",
+        ),
+        (
+            "mcp__github__push_files",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "branch": "main",
+                "message": "Add docs",
+                "files": [
+                    {"path": "a.md", "content": "Clean.\n"},
+                    {"path": "b.md", "content": "Contact zofia@example.com\n"}
+                ]
+            }),
+            "personal email",
+        ),
+        (
+            "mcp__github__push_files",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "branch": "main",
+                "message": format!("Batch update\n\n{CREDIT}"),
+                "files": [{"path": "a.md", "content": "Clean.\n"}]
+            }),
+            "Claude is credited",
+        ),
+        (
+            "mcp__github__delete_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "branch": "main",
+                "path": "old.md",
+                "message": "Remove /home/zofia/old.md"
+            }),
+            "username in a path",
+        ),
+        (
+            "mcp__github__merge_pull_request",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "pullNumber": 12,
+                "commit_title": "Merge feature",
+                "commit_message": format!("Squash merge\n\n{CREDIT}")
+            }),
+            "Claude is credited",
+        ),
+        (
+            "mcp__github__enable_pull_request_auto_merge",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "pull_number": 12,
+                "commit_title": "Ship C:\\Users\\zofia\\app"
+            }),
+            "username in a path",
+        ),
+    ] {
+        let (code, stdout, stderr) = s.hook_tool(tool, input);
+        assert_eq!(code, 0, "{tool} stderr: {stderr}");
+        let json: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{tool} expected deny JSON, got {stdout:?}: {e}"));
+        let reason = json["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap_or("");
+        assert_eq!(
+            json["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{tool}: {json}"
+        );
+        assert!(reason.contains(needle), "{tool}: {reason}");
+    }
+
+    // File path warnings match scan.rs (username in name/folder, private files).
+    for (tool, input, needle) in [
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": "notes/zofia_todo.md",
+                "branch": "main",
+                "message": "Add notes",
+                "content": "Clean.\n"
+            }),
+            "username in a file name",
+        ),
+        (
+            "mcp__github__push_files",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "branch": "main",
+                "message": "Add config",
+                "files": [{"path": "app/.env", "content": "PORT=8080\n"}]
+            }),
+            ".env file",
+        ),
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": "keys\\id_rsa",
+                "branch": "main",
+                "message": "Add file",
+                "content": "placeholder\n"
+            }),
+            "Private key file",
+        ),
+    ] {
+        let (code, stdout, stderr) = s.hook_tool(tool, input);
+        assert_eq!(code, 0, "{tool} stderr: {stderr}");
+        let json: Value = serde_json::from_str(&stdout).unwrap();
+        assert!(
+            json["hookSpecificOutput"]
+                .get("permissionDecision")
+                .is_none(),
+            "{tool}: {json}"
+        );
+        assert!(
+            json["systemMessage"].as_str().unwrap().contains(needle),
+            "{tool}: {json}"
+        );
+    }
+
+    // Someone else's repo softens AI credit on merge_pull_request to a warning.
+    let (code, stdout, stderr) = s.hook_tool(
+        "mcp__github__merge_pull_request",
+        serde_json::json!({
+            "owner": "other",
+            "repo": "repo",
+            "pullNumber": 4,
+            "commit_message": CREDIT
+        }),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let json: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        json["hookSpecificOutput"]
+            .get("permissionDecision")
+            .is_none(),
+        "{json}"
+    );
+    assert!(
+        json["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("Claude is credited"),
+        "{json}"
+    );
+
+    // LICENSE email exemption, clean calls, delete_file removing .env, default merge,
+    // and reading tools all stay silent.
+    for (tool, input) in [
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": "LICENSE",
+                "branch": "main",
+                "message": "Add license",
+                "content": "Copyright 2026 Zofia <zofia@example.com>\n"
+            }),
+        ),
+        (
+            "mcp__github__push_files",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "branch": "main",
+                "message": "Update README",
+                "files": [{"path": "README.md", "content": "Example: C:\\Users\\alex\\work\n"}]
+            }),
+        ),
+        (
+            "mcp__github__delete_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "branch": "main",
+                "path": ".env",
+                "message": "Remove accidentally committed env file"
+            }),
+        ),
+        (
+            "mcp__github__merge_pull_request",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "pullNumber": 9,
+                "merge_method": "merge"
+            }),
+        ),
+        (
+            "mcp__github__enable_pull_request_auto_merge",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "pull_number": 9,
+                "merge_method": "squash"
+            }),
+        ),
+        (
+            "mcp__github__get_file_contents",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": ".env"
+            }),
+        ),
+        (
+            "mcp__github__get_commit",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "sha": "abc123"
+            }),
+        ),
+        (
+            "mcp__github__list_commits",
+            serde_json::json!({"owner": "zofia", "repo": "work"}),
+        ),
+        (
+            "mcp__github__get_repository_tree",
+            serde_json::json!({"owner": "zofia", "repo": "work"}),
+        ),
+        (
+            "mcp__github__pull_request_read",
+            serde_json::json!({"owner": "zofia", "repo": "work", "pullNumber": 9}),
+        ),
+        (
+            "mcp__github__update_pull_request_branch",
+            serde_json::json!({"owner": "zofia", "repo": "work", "pullNumber": 9}),
+        ),
+    ] {
+        let (code, stdout, stderr) = s.hook_tool(tool, input);
+        assert_eq!(code, 0, "{tool} stderr: {stderr}");
+        assert!(stdout.is_empty(), "{tool}: {stdout}");
+    }
+}
+
+#[test]
+fn github_mcp_encoded_or_oversized_content_reports_honest_notice() {
+    let s = Sandbox::own_repo("");
+    // Base64 of "See /home/zofia/dev\n" (no real secret).
+    let b64_note = "U2VlIC9ob21lL3pvZmlhL2Rldgo=";
+
+    for (tool, input, needle) in [
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": "blob.bin",
+                "branch": "main",
+                "message": "Upload blob",
+                "encoding": "base64",
+                "content": b64_note
+            }),
+            "base64 encoding",
+        ),
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": "blob.txt",
+                "branch": "main",
+                "message": "Upload blob",
+                "content": b64_note
+            }),
+            "base64-encoded",
+        ),
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": "utf16.txt",
+                "branch": "main",
+                "message": "Upload utf16",
+                "content": "h\0i\0\n\0"
+            }),
+            "null bytes",
+        ),
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": "page.html",
+                "branch": "main",
+                "message": "Add image",
+                "content": "<img src=\"data:image/png;base64,iVBORw0KGgo=\">"
+            }),
+            "base64-encoded",
+        ),
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": "missing.txt",
+                "branch": "main",
+                "message": "Update"
+            }),
+            "no readable content",
+        ),
+        (
+            "mcp__github__push_files",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "branch": "main",
+                "message": "Push bad shape",
+                "files": "not-an-array"
+            }),
+            "no readable files list",
+        ),
+        (
+            "mcp__github__push_files",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "branch": "main",
+                "message": "Push encoded",
+                "files": [{"path": "x.bin", "encoding": "base64", "content": b64_note}]
+            }),
+            "base64 encoding",
+        ),
+    ] {
+        let (code, stdout, stderr) = s.hook_tool(tool, input);
+        assert_eq!(code, 0, "{tool} stderr: {stderr}");
+        let json: Value = serde_json::from_str(&stdout).unwrap();
+        assert!(
+            json["hookSpecificOutput"]
+                .get("permissionDecision")
+                .is_none(),
+            "{tool}: {json}"
+        );
+        let msg = json["systemMessage"].as_str().unwrap();
+        assert!(msg.contains(needle), "{tool}: {msg}");
+        assert!(
+            !msg.contains(b64_note),
+            "notice must not echo content: {msg}"
+        );
+    }
+
+    // A data URL does not hide plaintext leaks elsewhere in the same file.
+    let (code, stdout, _) = s.hook_tool(
+        "mcp__github__create_or_update_file",
+        serde_json::json!({
+            "owner": "zofia",
+            "repo": "work",
+            "path": "page.html",
+            "branch": "main",
+            "message": "Add page",
+            "content": "<img src=\"data:image/png;base64,iVBORw0KGgo=\">\n<p>/home/zofia/site</p>\n"
+        }),
+    );
+    assert_eq!(code, 0);
+    let json: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        json["hookSpecificOutput"]["permissionDecision"], "deny",
+        "{json}"
+    );
+
+    // SHA-256 hex digest is not misclassified as base64.
+    let (code, stdout, _) = s.hook_tool(
+        "mcp__github__create_or_update_file",
+        serde_json::json!({
+            "owner": "zofia",
+            "repo": "work",
+            "path": "checksum.txt",
+            "branch": "main",
+            "message": "Save checksum",
+            "content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }),
+    );
+    assert_eq!(code, 0);
+    assert!(stdout.is_empty(), "{stdout}");
+
+    // Content over 10 MB is skipped with an honest notice (commit message is still checked).
+    let big = "a".repeat(10 * 1024 * 1024 + 64);
+    let (code, stdout, _) = s.hook_tool(
+        "mcp__github__create_or_update_file",
+        serde_json::json!({
+            "owner": "zofia",
+            "repo": "work",
+            "path": "huge.txt",
+            "branch": "main",
+            "message": "Add huge file",
+            "content": big
+        }),
+    );
+    assert_eq!(code, 0);
+    let json: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        json["hookSpecificOutput"]
+            .get("permissionDecision")
+            .is_none(),
+        "{json}"
+    );
+    assert!(
+        json["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("over 10 MB"),
+        "{json}"
+    );
+
+    let (code, stdout, _) = s.hook_tool(
+        "mcp__github__create_or_update_file",
+        serde_json::json!({
+            "owner": "zofia",
+            "repo": "work",
+            "path": "huge.txt",
+            "branch": "main",
+            "message": format!("Add huge file\n\n{CREDIT}"),
+            "content": big
+        }),
+    );
+    assert_eq!(code, 0);
+    let json: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        json["hookSpecificOutput"]["permissionDecision"], "deny",
+        "{json}"
+    );
+}
+
+#[test]
+fn doctor_reports_outdated_claude_hook_without_changing_settings() {
+    let s = Sandbox::own_repo("");
+    fs::create_dir_all(&s.claude_dir).unwrap();
+    let settings_path = s.claude_dir.join("settings.json");
+
+    // 1. Current hook installed by this version reports ok.
+    assert!(s.lastlook(&["claude", "--yes"]).0);
+    let (_, doctor_ok, _) = s.lastlook(&["doctor"]);
+    assert!(
+        doctor_ok.contains("ok       Claude Code checks gh commands and GitHub MCP tools"),
+        "{doctor_ok}"
+    );
+
+    let current: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    let current_matcher = current["hooks"]["PreToolUse"][0]["matcher"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let exe = current["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Older matcher (PR 13 style) is flagged without modifying settings.json.
+    let old_matcher_json = serde_json::to_string_pretty(&serde_json::json!({
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": "Bash|PowerShell",
+                "hooks": [{
+                    "type": "command",
+                    "command": exe,
+                    "args": ["hook", "agent"]
+                }]
+            }]
+        }
+    }))
+    .unwrap();
+    fs::write(&settings_path, &old_matcher_json).unwrap();
+    let (_, out, _) = s.lastlook(&["doctor"]);
+    assert!(out.contains("older matcher"), "{out}");
+    assert!(
+        out.contains("lastlook claude --remove --yes, then: lastlook claude --yes"),
+        "{out}"
+    );
+    assert_eq!(
+        fs::read_to_string(&settings_path).unwrap(),
+        old_matcher_json
+    );
+
+    // `lastlook claude` (read-only when already installed) also reports the update command.
+    let (_, claude_out, _) = s.lastlook(&["claude"]);
+    assert!(claude_out.contains("older matcher"), "{claude_out}");
+    assert!(
+        claude_out.contains("lastlook claude --remove --yes, then: lastlook claude --yes"),
+        "{claude_out}"
+    );
+    assert_eq!(
+        fs::read_to_string(&settings_path).unwrap(),
+        old_matcher_json
+    );
+
+    // 3. Older PR 14 matcher (missing file/merge tools) is also flagged.
+    let pr14_matcher = "^(Bash|PowerShell|mcp__.*__(create_pull_request|update_pull_request|create_issue|update_issue|issue_write|add_issue_comment|add_comment_to_pending_review|add_reply_to_pull_request_comment|pull_request_review_write|create_pull_request_review))$";
+    let pr14_json = serde_json::to_string_pretty(&serde_json::json!({
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": pr14_matcher,
+                "hooks": [{
+                    "type": "command",
+                    "command": exe,
+                    "args": ["hook", "agent"]
+                }]
+            }]
+        }
+    }))
+    .unwrap();
+    fs::write(&settings_path, &pr14_json).unwrap();
+    let (_, out, _) = s.lastlook(&["doctor"]);
+    assert!(out.contains("older matcher"), "{out}");
+    assert_eq!(fs::read_to_string(&settings_path).unwrap(), pr14_json);
+
+    // 4. Current matcher with older extra arguments is flagged without modifying settings.json.
+    let old_args_json = serde_json::to_string_pretty(&serde_json::json!({
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": current_matcher,
+                "hooks": [{
+                    "type": "command",
+                    "command": exe,
+                    "args": ["hook", "agent", "--old-flag"]
+                }]
+            }]
+        }
+    }))
+    .unwrap();
+    fs::write(&settings_path, &old_args_json).unwrap();
+    let (_, out, _) = s.lastlook(&["doctor"]);
+    assert!(out.contains("older arguments"), "{out}");
+    assert!(
+        out.contains("lastlook claude --remove --yes, then: lastlook claude --yes"),
+        "{out}"
+    );
+    assert_eq!(fs::read_to_string(&settings_path).unwrap(), old_args_json);
+
+    // 5. Shell-form hook (no args array) with older matcher reports both matcher and arguments.
+    let shell_form_json = serde_json::to_string_pretty(&serde_json::json!({
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": "Bash|PowerShell",
+                "hooks": [{
+                    "type": "command",
+                    "command": "lastlook hook agent"
+                }]
+            }]
+        }
+    }))
+    .unwrap();
+    fs::write(&settings_path, &shell_form_json).unwrap();
+    let (_, out, _) = s.lastlook(&["doctor"]);
+    assert!(out.contains("older matcher and arguments"), "{out}");
+    assert!(
+        out.contains("lastlook claude --remove --yes, then: lastlook claude --yes"),
+        "{out}"
+    );
+    assert_eq!(fs::read_to_string(&settings_path).unwrap(), shell_form_json);
+}
