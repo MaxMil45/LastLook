@@ -304,7 +304,12 @@ fn evaluate_targets(targets: Vec<GhTarget>, subject: &str) -> Option<String> {
         }
         let policy = target_policy(&personal, target.cwd.as_deref(), target.repo.as_deref());
         for text_item in target.texts {
-            let Ok(mut report) = scan::text(&text_item.text, &policy, &personal) else {
+            let scanned = if text_item.is_file {
+                scan::file_text(&text_item.text, &personal)
+            } else {
+                scan::text(&text_item.text, &policy, &personal)
+            };
+            let Ok(mut report) = scanned else {
                 unchecked.push(format!("{} could not be scanned", text_item.label));
                 continue;
             };
@@ -312,9 +317,11 @@ fn evaluate_targets(targets: Vec<GhTarget>, subject: &str) -> Option<String> {
             // `scan::text`, so `commit-msg` is never stricter than `pre-push`.
             if let Some(emails) = &emails {
                 for (number, line) in (1..).zip(text_item.text.lines()) {
-                    let found = match &text_item.file {
-                        Some(file) => emails.find_in_line(file, line.as_bytes()),
-                        None => emails.find(line.as_bytes()),
+                    let found = if text_item.is_file {
+                        emails
+                            .find_in_line(text_item.file.as_deref().unwrap_or(""), line.as_bytes())
+                    } else {
+                        emails.find(line.as_bytes())
                     };
                     if found {
                         report.findings.push(Finding {
@@ -606,6 +613,7 @@ fn check_mcp_file_content(
                 label: label.to_string(),
                 text: s.clone(),
                 file: file_path.map(str::to_string),
+                is_file: true,
             });
         }
         Value::Null => {}
@@ -965,6 +973,8 @@ struct TextItem {
     text: String,
     /// Repository file path when checking file content, so email rules match `scan.rs`.
     file: Option<String>,
+    /// True for file contents (even when `file` is missing), so AI credit is not flagged.
+    is_file: bool,
 }
 
 impl TextItem {
@@ -973,6 +983,7 @@ impl TextItem {
             label,
             text,
             file: None,
+            is_file: false,
         }
     }
 }

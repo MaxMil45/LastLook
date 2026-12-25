@@ -1205,6 +1205,149 @@ fn github_mcp_tools_are_checked_and_matcher_covers_them() {
 }
 
 #[test]
+fn ai_credit_is_allowed_in_mcp_file_contents_but_blocked_in_messages() {
+    let s = Sandbox::own_repo("");
+
+    // Same credit line in file contents (normal file, missing path, push_files, symlink)
+    // stays silent, matching `git push`.
+    for (tool, input) in [
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": "README.md",
+                "branch": "main",
+                "message": "Document trailer format",
+                "content": format!("Example trailer:\n{CREDIT}\n")
+            }),
+        ),
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "branch": "main",
+                "message": "Add fixture",
+                "content": format!("{CREDIT}\n")
+            }),
+        ),
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": "docs-link",
+                "branch": "main",
+                "message": "Update link",
+                "allow_symlink_write": true,
+                "content": CREDIT
+            }),
+        ),
+        (
+            "mcp__github__push_files",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "branch": "main",
+                "message": "Add tests",
+                "files": [
+                    {"path": "tests/fixture.txt", "content": format!("{CREDIT}\n")},
+                    {"content": format!("{CREDIT}\n")}
+                ]
+            }),
+        ),
+    ] {
+        let (code, stdout, stderr) = s.hook_tool(tool, input);
+        assert_eq!(code, 0, "{tool} stderr: {stderr}");
+        assert!(
+            stdout.is_empty(),
+            "{tool} must allow credit in file content: {stdout}"
+        );
+    }
+
+    // A path leak in file content still blocks, without reporting the credit line.
+    let (code, stdout, stderr) = s.hook_tool(
+        "mcp__github__create_or_update_file",
+        serde_json::json!({
+            "owner": "zofia",
+            "repo": "work",
+            "path": "notes.md",
+            "branch": "main",
+            "message": "Add notes",
+            "content": format!("{CREDIT}\nSee /home/zofia/dev\n")
+        }),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let json: Value = serde_json::from_str(&stdout).unwrap();
+    let reason = json["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert_eq!(json["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(reason.contains("username in a path"), "{reason}");
+    assert!(!reason.contains("credited"), "{reason}");
+
+    // The exact same credit line in commit or merge messages still blocks.
+    for (tool, input) in [
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": "README.md",
+                "branch": "main",
+                "message": format!("Update README\n\n{CREDIT}"),
+                "content": "Clean.\n"
+            }),
+        ),
+        (
+            "mcp__github__push_files",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "branch": "main",
+                "message": format!("Push files\n\n{CREDIT}"),
+                "files": [{"path": "a.txt", "content": "Clean.\n"}]
+            }),
+        ),
+        (
+            "mcp__github__delete_file",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "branch": "main",
+                "path": "old.txt",
+                "message": format!("Delete old file\n\n{CREDIT}")
+            }),
+        ),
+        (
+            "mcp__github__merge_pull_request",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "pullNumber": 5,
+                "commit_message": CREDIT
+            }),
+        ),
+    ] {
+        let (code, stdout, stderr) = s.hook_tool(tool, input);
+        assert_eq!(code, 0, "{tool} stderr: {stderr}");
+        let json: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            json["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{tool}: {json}"
+        );
+        assert!(
+            json["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap()
+                .contains("Claude is credited"),
+            "{tool}: {json}"
+        );
+    }
+}
+
+#[test]
 fn github_mcp_file_push_and_merge_tools_are_checked() {
     let s = Sandbox::own_repo("emails = [\"zofia@example.com\"]\nemail = \"block\"\n");
 

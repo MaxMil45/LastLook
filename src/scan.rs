@@ -699,6 +699,20 @@ pub fn text(text: &str, policy: &Policy, personal: &Personal) -> Result<Report> 
     Ok(report)
 }
 
+/// Checks file content without AI credit, matching `Scan::lines` on a normal push.
+pub(crate) fn file_text(text: &str, personal: &Personal) -> Result<Report> {
+    let paths = Matcher::new(&config::usernames(personal))?;
+    let mut report = Report {
+        checked: vec!["file paths"],
+        ..Report::default()
+    };
+    for (number, line) in (1..).zip(text.lines()) {
+        let place = format!("line {number}");
+        add_path(&paths, "", &place, "", line.as_bytes(), &mut report);
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::account;
