@@ -202,7 +202,8 @@ paired with hard look-alikes (such as `example.com` and noreply addresses, place
 hashes, UUIDs, version numbers, `/home/user`, lock files, and ordinary words that are also names).
 
 First run (with gitleaks installed): **found 53 of 54; 0 false alarms in 54** (1 miss: a personal
-email passed to `lastlook text` was not flagged).
+email passed to `lastlook text` was not flagged). After fixing `lastlook text` to check personal
+emails: **found 54 of 54; 0 false alarms in 54**.
 
 These cases were made up by us, so these numbers are **not** a promise about real-world use.
 On machines without gitleaks (including GitHub Actions), the 14 secret cases report

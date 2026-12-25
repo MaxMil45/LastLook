@@ -18,8 +18,8 @@ use tempfile::TempDir;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 /// Case IDs currently known to be wrong (miss or false alarm).
-/// Empty before the first run; populated after measuring so regressions and fixes are both caught.
-const KNOWN_WRONG: &[&str] = &["email-06"];
+/// Populated after measuring so regressions and fixes are both caught.
+const KNOWN_WRONG: &[&str] = &[];
 
 const PERSONAL_EMAIL: &str = "zofia.kowalska@home-mail.test";
 const NOREPLY_EMAIL: &str = "1+zofia@users.noreply.github.com";

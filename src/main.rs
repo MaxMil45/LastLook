@@ -303,9 +303,12 @@ fn message(repo: &Repo, text: &str, commit: bool) -> Result<bool> {
         .map_or_else(|| Ok(config::Project::default()), config::project)?;
     let policy = scan::policy(&personal, &project, origin(repo).as_deref());
     let mut report = scan::text(text, &policy, &personal)?;
-    if commit {
-        scan::text_emails(text, &personal, |line| is_git_note(repo, line), &mut report)?;
-    }
+    scan::text_emails(
+        text,
+        &personal,
+        |line| commit && is_git_note(repo, line),
+        &mut report,
+    )?;
     let folder = top.as_deref().unwrap_or(Path::new("."));
     scan::text_secrets(folder, text, &mut report);
     report
