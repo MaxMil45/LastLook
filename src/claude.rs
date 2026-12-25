@@ -1,0 +1,604 @@
+//! Opt-in setup and removal for the Claude Code PreToolUse hook.
+//!
+//! Uses Claude Code's user-level settings file (`~/.claude/settings.json`, or
+//! `$CLAUDE_CONFIG_DIR/settings.json`) and exec-form command hooks so Windows
+//! runs `lastlook.exe` directly with or without Git Bash:
+//! - https://code.claude.com/docs/en/hooks#hook-locations
+//! - https://code.claude.com/docs/en/hooks#matcher-patterns
+//! - https://code.claude.com/docs/en/hooks#exec-form-and-shell-form
+
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+const MATCHER: &str = "Bash|PowerShell";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Status {
+    Active,
+    Broken,
+    Off,
+}
+
+/// Location of the user's Claude Code settings file.
+pub fn settings_path() -> Result<PathBuf> {
+    if let Some(dir) = env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(dir).join("settings.json"));
+    }
+    let home = if cfg!(windows) {
+        env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))
+    } else {
+        env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))
+    }
+    .context("could not find your home folder")?;
+    Ok(PathBuf::from(home).join(".claude").join("settings.json"))
+}
+
+pub fn status() -> Status {
+    let Ok(path) = settings_path() else {
+        return Status::Off;
+    };
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Status::Off;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        return Status::Off;
+    };
+    let Some(groups) = value
+        .get("hooks")
+        .and_then(|h| h.get("PreToolUse"))
+        .and_then(Value::as_array)
+    else {
+        return Status::Off;
+    };
+    let mut found = false;
+    for group in groups {
+        let Some(handlers) = group.get("hooks").and_then(Value::as_array) else {
+            continue;
+        };
+        for handler in handlers {
+            if is_our_handler(handler) {
+                found = true;
+                if handler_works(handler) {
+                    return Status::Active;
+                }
+            }
+        }
+    }
+    if found { Status::Broken } else { Status::Off }
+}
+
+/// Turns the Claude Code hook on or off. Previews the change unless `yes` is true.
+pub fn run(remove: bool, yes: bool) -> Result<bool> {
+    let path = settings_path()?;
+    let exe = env::current_exe()?.to_string_lossy().into_owned();
+    let entry = hook_group_json(&exe);
+
+    if remove {
+        return run_remove(&path, yes);
+    }
+
+    let existing = match fs::read_to_string(&path) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),
+    };
+
+    if let Some(raw) = &existing
+        && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+        && has_our_hook(&parsed)
+    {
+        println!(
+            "LastLook is already set to check Claude Code's gh commands in {}.",
+            path.display()
+        );
+        return Ok(true);
+    }
+
+    let merged = match &existing {
+        None => Some(new_settings_file(&entry)),
+        Some(raw) => merge_add(raw, &entry),
+    };
+
+    let Some(updated) = merged else {
+        println!(
+            "LastLook left {} untouched because it uses formatting LastLook does not want to rewrite.",
+            path.display()
+        );
+        println!("Add this entry under \"hooks\" -> \"PreToolUse\" yourself:\n");
+        println!("{}", indent_block(&entry, 2));
+        return Ok(false);
+    };
+
+    if !yes {
+        println!(
+            "LastLook would {} {} to check Claude Code's gh commands before they publish text:",
+            if existing.is_some() {
+                "update"
+            } else {
+                "create"
+            },
+            path.display()
+        );
+        println!("\nAdd under hooks.PreToolUse:\n{}", indent_block(&entry, 2));
+        println!("\nEverything already in that file would be kept as it is.");
+        println!("Nothing has changed. Run this again with --yes to go ahead.");
+        return Ok(true);
+    }
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("could not create {}", parent.display()))?;
+    }
+    fs::write(&path, updated).with_context(|| format!("could not write {}", path.display()))?;
+    println!(
+        "LastLook now checks Claude Code's gh commands before they publish text (in {}).",
+        path.display()
+    );
+    println!("To turn it off: lastlook claude --remove --yes");
+    Ok(true)
+}
+
+fn run_remove(path: &Path, yes: bool) -> Result<bool> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("LastLook is not set up for Claude Code.");
+            return Ok(true);
+        }
+        Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),
+    };
+
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        println!(
+            "LastLook left {} untouched because it uses formatting LastLook does not want to rewrite.",
+            path.display()
+        );
+        println!(
+            "Remove the LastLook \"hook\" / \"agent\" entry from \"hooks\" -> \"PreToolUse\" yourself."
+        );
+        return Ok(false);
+    };
+
+    if !has_our_hook(&parsed) {
+        println!("LastLook is not set up for Claude Code.");
+        return Ok(true);
+    }
+
+    let Some(updated) = merge_remove(&raw) else {
+        println!(
+            "LastLook left {} untouched because its hooks section has an unexpected layout.",
+            path.display()
+        );
+        println!(
+            "Remove the LastLook \"hook\" / \"agent\" entry from \"hooks\" -> \"PreToolUse\" yourself."
+        );
+        return Ok(false);
+    };
+
+    if !yes {
+        println!(
+            "LastLook would remove its PreToolUse hook from {}.",
+            path.display()
+        );
+        println!("Everything else in that file would be kept as it is.");
+        println!("Nothing has changed. Run this again with --yes to go ahead.");
+        return Ok(true);
+    }
+
+    fs::write(path, updated).with_context(|| format!("could not write {}", path.display()))?;
+    println!(
+        "Removed LastLook's Claude Code hook from {}.",
+        path.display()
+    );
+    Ok(true)
+}
+
+fn hook_group_json(exe: &str) -> String {
+    let group = json!({
+        "matcher": MATCHER,
+        "hooks": [
+            {
+                "type": "command",
+                "command": exe,
+                "args": ["hook", "agent"]
+            }
+        ]
+    });
+    serde_json::to_string_pretty(&group).expect("valid hook JSON")
+}
+
+fn new_settings_file(group_json: &str) -> String {
+    format!(
+        "{{\n  \"hooks\": {{\n    \"PreToolUse\": [\n{}\n    ]\n  }}\n}}\n",
+        indent_block(group_json, 6)
+    )
+}
+
+fn indent_block(text: &str, spaces: usize) -> String {
+    let pad = " ".repeat(spaces);
+    text.lines()
+        .map(|line| format!("{pad}{line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn is_our_handler(handler: &Value) -> bool {
+    if handler.get("type").and_then(Value::as_str) != Some("command") {
+        return false;
+    }
+    let Some(cmd) = handler.get("command").and_then(Value::as_str) else {
+        return false;
+    };
+    if let Some(args) = handler.get("args").and_then(Value::as_array) {
+        let is_hook_agent = args.len() == 2
+            && args[0].as_str() == Some("hook")
+            && args[1].as_str() == Some("agent");
+        return is_hook_agent && is_lastlook_exe(cmd);
+    }
+    // Also recognise a manually pasted shell-form command.
+    cmd.to_lowercase().contains("lastlook") && cmd.contains("hook agent")
+}
+
+fn handler_works(handler: &Value) -> bool {
+    let Some(cmd) = handler.get("command").and_then(Value::as_str) else {
+        return false;
+    };
+    if handler.get("args").is_some() {
+        if !cmd.contains(['/', '\\']) {
+            return true;
+        }
+        return Path::new(cmd).is_file();
+    }
+    true
+}
+
+fn is_lastlook_exe(cmd: &str) -> bool {
+    let base = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
+    base.eq_ignore_ascii_case("lastlook") || base.eq_ignore_ascii_case("lastlook.exe")
+}
+
+fn has_our_hook(root: &Value) -> bool {
+    root.get("hooks")
+        .and_then(|h| h.get("PreToolUse"))
+        .and_then(Value::as_array)
+        .is_some_and(|groups| {
+            groups.iter().any(|g| {
+                g.get("hooks")
+                    .and_then(Value::as_array)
+                    .is_some_and(|hs| hs.iter().any(is_our_handler))
+            })
+        })
+}
+
+// ---------------------------------------------------------------------------
+// Surgical span-based JSON edits (preserves all untouched text verbatim)
+// ---------------------------------------------------------------------------
+
+struct ObjEntry {
+    key: String,
+    val_start: usize,
+    val_end: usize,
+}
+
+fn merge_add(raw: &str, group_json: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    if !parsed.is_object() {
+        return None;
+    }
+    let root_start = skip_ws(raw, 0);
+    let (root_entries, root_close) = scan_object(raw, root_start)?;
+    let hooks_matches: Vec<_> = root_entries.iter().filter(|e| e.key == "hooks").collect();
+    if hooks_matches.len() > 1 {
+        return None;
+    }
+
+    let updated = match hooks_matches.first() {
+        None => {
+            let block = format!(
+                "\"hooks\": {{\n    \"PreToolUse\": [\n{}\n    ]\n  }}",
+                indent_block(group_json, 6)
+            );
+            insert_object_member(raw, root_start, root_close, &root_entries, &block, 2)
+        }
+        Some(hooks_entry) => {
+            if raw.as_bytes().get(hooks_entry.val_start) != Some(&b'{') {
+                return None;
+            }
+            let (hooks_entries, hooks_close) = scan_object(raw, hooks_entry.val_start)?;
+            let pre_matches: Vec<_> = hooks_entries
+                .iter()
+                .filter(|e| e.key == "PreToolUse")
+                .collect();
+            if pre_matches.len() > 1 {
+                return None;
+            }
+            match pre_matches.first() {
+                None => {
+                    let block =
+                        format!("\"PreToolUse\": [\n{}\n    ]", indent_block(group_json, 6));
+                    insert_object_member(
+                        raw,
+                        hooks_entry.val_start,
+                        hooks_close,
+                        &hooks_entries,
+                        &block,
+                        4,
+                    )
+                }
+                Some(pre_entry) => {
+                    if raw.as_bytes().get(pre_entry.val_start) != Some(&b'[') {
+                        return None;
+                    }
+                    let (items, arr_close) = scan_array(raw, pre_entry.val_start)?;
+                    insert_array_item(
+                        raw,
+                        pre_entry.val_start,
+                        arr_close,
+                        &items,
+                        &indent_block(group_json, 6),
+                        4,
+                    )
+                }
+            }
+        }
+    };
+
+    // Verify the edited document is still valid JSON before writing anything.
+    serde_json::from_str::<Value>(&updated).ok()?;
+    Some(updated)
+}
+
+fn merge_remove(raw: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    if !parsed.is_object() {
+        return None;
+    }
+    let root_start = skip_ws(raw, 0);
+    let (root_entries, _) = scan_object(raw, root_start)?;
+    let hooks_entry = root_entries.iter().find(|e| e.key == "hooks")?;
+    if raw.as_bytes().get(hooks_entry.val_start) != Some(&b'{') {
+        return None;
+    }
+    let (hooks_entries, _) = scan_object(raw, hooks_entry.val_start)?;
+    let pre_entry = hooks_entries.iter().find(|e| e.key == "PreToolUse")?;
+    if raw.as_bytes().get(pre_entry.val_start) != Some(&b'[') {
+        return None;
+    }
+
+    let mut text = raw.to_string();
+    loop {
+        let pre_start = find_pretooluse_array(&text)?;
+        let (items, arr_close) = scan_array(&text, pre_start)?;
+        let mut changed = false;
+
+        for (idx, &(start, end)) in items.iter().enumerate() {
+            let group_val: Value = serde_json::from_str(&text[start..end]).ok()?;
+            let Some(handlers) = group_val.get("hooks").and_then(Value::as_array) else {
+                continue;
+            };
+            if !handlers.iter().any(is_our_handler) {
+                continue;
+            }
+            if handlers.iter().all(is_our_handler) {
+                text = remove_array_item(&text, pre_start, arr_close, &items, idx);
+                changed = true;
+                break;
+            }
+            // Shared matcher group: remove only our handler from its inner `hooks` array.
+            let (group_entries, _) = scan_object(&text, start)?;
+            let inner = group_entries.iter().find(|e| e.key == "hooks")?;
+            let (inner_items, inner_close) = scan_array(&text, inner.val_start)?;
+            if let Some(h_idx) = inner_items.iter().position(|&(hs, he)| {
+                serde_json::from_str::<Value>(&text[hs..he]).is_ok_and(|v| is_our_handler(&v))
+            }) {
+                text = remove_array_item(&text, inner.val_start, inner_close, &inner_items, h_idx);
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    serde_json::from_str::<Value>(&text).ok()?;
+    Some(text)
+}
+
+fn find_pretooluse_array(raw: &str) -> Option<usize> {
+    let root_start = skip_ws(raw, 0);
+    let (root_entries, _) = scan_object(raw, root_start)?;
+    let hooks_entry = root_entries.iter().find(|e| e.key == "hooks")?;
+    let (hooks_entries, _) = scan_object(raw, hooks_entry.val_start)?;
+    let pre_entry = hooks_entries.iter().find(|e| e.key == "PreToolUse")?;
+    (raw.as_bytes().get(pre_entry.val_start) == Some(&b'[')).then_some(pre_entry.val_start)
+}
+
+fn insert_object_member(
+    raw: &str,
+    open_brace: usize,
+    close_brace: usize,
+    entries: &[ObjEntry],
+    member_text: &str,
+    indent: usize,
+) -> String {
+    let pad = " ".repeat(indent);
+    let close_pad = " ".repeat(indent.saturating_sub(2));
+    if let Some(last) = entries.last() {
+        format!(
+            "{},\n{pad}{member_text}{}",
+            &raw[..last.val_end],
+            &raw[last.val_end..]
+        )
+    } else {
+        format!(
+            "{}\n{pad}{member_text}\n{close_pad}{}",
+            &raw[..open_brace + 1],
+            &raw[close_brace..]
+        )
+    }
+}
+
+fn insert_array_item(
+    raw: &str,
+    open_bracket: usize,
+    close_bracket: usize,
+    items: &[(usize, usize)],
+    indented_item: &str,
+    close_indent: usize,
+) -> String {
+    let close_pad = " ".repeat(close_indent);
+    if let Some(&(_, last_end)) = items.last() {
+        format!("{},\n{indented_item}{}", &raw[..last_end], &raw[last_end..])
+    } else {
+        format!(
+            "{}\n{indented_item}\n{close_pad}{}",
+            &raw[..open_bracket + 1],
+            &raw[close_bracket..]
+        )
+    }
+}
+
+fn remove_array_item(
+    raw: &str,
+    open_bracket: usize,
+    close_bracket: usize,
+    items: &[(usize, usize)],
+    idx: usize,
+) -> String {
+    if items.len() == 1 {
+        format!("{}{}", &raw[..open_bracket + 1], &raw[close_bracket..])
+    } else if idx > 0 {
+        let prev_end = items[idx - 1].1;
+        let this_end = items[idx].1;
+        format!("{}{}", &raw[..prev_end], &raw[this_end..])
+    } else {
+        let this_start = items[0].0;
+        let next_start = items[1].0;
+        format!("{}{}", &raw[..this_start], &raw[next_start..])
+    }
+}
+
+fn skip_ws(raw: &str, mut i: usize) -> usize {
+    let bytes = raw.as_bytes();
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn scan_string(raw: &str, start: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn scan_value(raw: &str, start: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let b = *bytes.get(start)?;
+    match b {
+        b'"' => scan_string(raw, start),
+        b'{' | b'[' => {
+            let mut i = start;
+            let mut depth = 0usize;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' => i = scan_string(raw, i)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        i += 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let mut i = start;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b',' | b'}' | b']')
+            {
+                i += 1;
+            }
+            (i > start).then_some(i)
+        }
+    }
+}
+
+fn scan_object(raw: &str, open_brace: usize) -> Option<(Vec<ObjEntry>, usize)> {
+    let bytes = raw.as_bytes();
+    if bytes.get(open_brace) != Some(&b'{') {
+        return None;
+    }
+    let mut entries = Vec::new();
+    let mut i = skip_ws(raw, open_brace + 1);
+    if bytes.get(i) == Some(&b'}') {
+        return Some((entries, i));
+    }
+    loop {
+        let key_end = scan_string(raw, i)?;
+        let key: String = serde_json::from_str(&raw[i..key_end]).ok()?;
+        i = skip_ws(raw, key_end);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        let val_start = skip_ws(raw, i + 1);
+        let val_end = scan_value(raw, val_start)?;
+        entries.push(ObjEntry {
+            key,
+            val_start,
+            val_end,
+        });
+        i = skip_ws(raw, val_end);
+        match bytes.get(i)? {
+            b',' => i = skip_ws(raw, i + 1),
+            b'}' => return Some((entries, i)),
+            _ => return None,
+        }
+    }
+}
+
+fn scan_array(raw: &str, open_bracket: usize) -> Option<(Vec<(usize, usize)>, usize)> {
+    let bytes = raw.as_bytes();
+    if bytes.get(open_bracket) != Some(&b'[') {
+        return None;
+    }
+    let mut items = Vec::new();
+    let mut i = skip_ws(raw, open_bracket + 1);
+    if bytes.get(i) == Some(&b']') {
+        return Some((items, i));
+    }
+    loop {
+        let item_start = i;
+        let item_end = scan_value(raw, item_start)?;
+        items.push((item_start, item_end));
+        i = skip_ws(raw, item_end);
+        match bytes.get(i)? {
+            b',' => i = skip_ws(raw, i + 1),
+            b']' => return Some((items, i)),
+            _ => return None,
+        }
+    }
+}

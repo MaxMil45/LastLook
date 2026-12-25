@@ -1,3 +1,5 @@
+mod agent;
+mod claude;
 mod config;
 mod credit;
 mod doctor;
@@ -16,6 +18,7 @@ mod report;
 mod right_click;
 mod scan;
 mod secrets;
+mod shell;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -77,6 +80,15 @@ enum Task {
         #[arg(long)]
         remove: bool,
     },
+    /// Check gh commands in Claude Code before they publish text
+    Claude {
+        /// Turn the Claude Code check off again
+        #[arg(long)]
+        remove: bool,
+        /// Make the change instead of only showing what would change
+        #[arg(long)]
+        yes: bool,
+    },
     /// Find your projects and check every push from them
     Setup {
         /// Folders to look in
@@ -121,10 +133,15 @@ enum Task {
 enum Hook {
     CommitMsg { file: PathBuf },
     PrePush { remote: String, url: String },
+    Agent,
 }
 
 fn main() -> ExitCode {
     let task = Cli::parse().command;
+    if matches!(task, Task::Hook { hook: Hook::Agent }) {
+        agent::run();
+        return ExitCode::SUCCESS;
+    }
     let stops = matches!(task, Task::Hook { .. });
     match run(task) {
         Ok(true) => ExitCode::SUCCESS,
@@ -206,6 +223,7 @@ fn run(task: Task) -> Result<bool> {
             );
             Ok(true)
         }
+        Task::Claude { remove, yes } => claude::run(remove, yes),
         Task::Install => {
             hooks::install(&here)?;
             println!("LastLook now checks every push from this project.");
@@ -240,6 +258,10 @@ fn run(task: Task) -> Result<bool> {
         Task::Hook {
             hook: Hook::PrePush { remote, url },
         } => pre_push(&here, &remote, &url),
+        Task::Hook { hook: Hook::Agent } => {
+            agent::run();
+            Ok(true)
+        }
     }
 }
 

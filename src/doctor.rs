@@ -1,7 +1,7 @@
 //! Says what is missing, and how to fix it. Changes nothing.
 
 use crate::{
-    config,
+    claude, config,
     email::{self, Address},
     git::Repo,
     hooks::{self, Cover},
@@ -65,6 +65,23 @@ pub fn run(folders: &[PathBuf]) -> Result<bool> {
         visit.good("New projects will be checked");
     } else {
         visit.optional("New projects will not be checked", SETUP);
+    }
+    match claude::status() {
+        claude::Status::Active => {
+            visit.good("Claude Code checks gh commands before publishing");
+        }
+        claude::Status::Broken => {
+            visit.optional(
+                "Claude Code hook points to LastLook where it no longer is",
+                "Run: lastlook claude --remove --yes, then: lastlook claude --yes",
+            );
+        }
+        claude::Status::Off => {
+            visit.optional(
+                "Claude Code is not set to check gh commands before publishing",
+                "Run: lastlook claude",
+            );
+        }
     }
     let mut projects: Vec<_> = folders.iter().flat_map(|f| hooks::projects(f)).collect();
     if folders.is_empty() {
