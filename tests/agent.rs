@@ -2518,7 +2518,10 @@ fn files_attached_to_a_release_are_checked() {
         let reason = s.deny_reason("Bash", command);
         assert!(!reason.contains("/home/zofia"), "{command}: {reason}");
     }
-    s.deny_reason("PowerShell", r"gh release upload v1 .\bad.md");
+    // A backslash only separates folders on Windows.
+    if cfg!(windows) {
+        s.deny_reason("PowerShell", r"gh release upload v1 .\bad.md");
+    }
 
     for command in [
         "gh release create v1 good.md --notes ok",
