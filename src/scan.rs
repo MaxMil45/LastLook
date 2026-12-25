@@ -431,13 +431,13 @@ fn email(emails: &Listed, commit: &str, place: &str, id: String) -> Finding {
 }
 
 /// Checks the names of files and folders, and mentions each only once.
-struct Named {
+pub(crate) struct Named {
     names: Names,
     seen: HashSet<(&'static str, String)>,
 }
 
 impl Named {
-    fn new(personal: &Personal) -> Result<Self> {
+    pub(crate) fn new(personal: &Personal) -> Result<Self> {
         Ok(Self {
             names: Names::new(&config::usernames(personal))?,
             seen: HashSet::new(),
@@ -445,7 +445,7 @@ impl Named {
     }
 
     /// `file` is the name that others will see, and `whole` also says where the file is kept.
-    fn add(&mut self, commit: &str, file: &str, whole: &str, report: &mut Report) {
+    pub(crate) fn add(&mut self, commit: &str, file: &str, whole: &str, report: &mut Report) {
         let name = self.names.find(file).map(|place| {
             let what = if place == file {
                 "Your username in a file name"
