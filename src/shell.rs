@@ -40,6 +40,13 @@ impl Word {
         self.dynamic_from.is_some_and(|at| at <= offset)
     }
 
+    pub fn mark_dynamic_at(&mut self, offset: usize) {
+        self.dynamic_from = Some(match self.dynamic_from {
+            Some(existing) => existing.min(offset),
+            None => offset,
+        });
+    }
+
     fn mark_dynamic(&mut self) {
         if self.dynamic_from.is_none() {
             self.dynamic_from = Some(self.text.len());
@@ -1250,6 +1257,26 @@ fn read_ps_word(src: &str, start: usize, nested: &mut Vec<String>) -> (Word, usi
                     nested.push(src[i + 2..inner_end].to_string());
                 }
                 i = end;
+            }
+            // PowerShell splatting (`@args`, `@params`, `@script:args`).
+            b'@' if i == start
+                && i + 1 < len
+                && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') =>
+            {
+                let mut j = i + 2;
+                while j < len
+                    && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b':'))
+                {
+                    j += 1;
+                }
+                if j >= len || is_ps_meta(bytes[j]) {
+                    word.mark_dynamic();
+                    word.text.push_str(&src[i..j]);
+                    i = j;
+                } else {
+                    word.text.push('@');
+                    i += 1;
+                }
             }
             _ => {
                 let ch = src[i..].chars().next().unwrap();

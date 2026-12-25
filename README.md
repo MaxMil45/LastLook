@@ -113,7 +113,7 @@ because others may already have a copy.
 | `lastlook check --all` | Check the whole history, including what is already published |
 | `lastlook check --list` | Show every problem, even when there are many of the same kind |
 | `lastlook text pr.md` | Check a pull request description before you post it |
-| `lastlook claude` | Preview turning on Claude Code checks for `gh` commands (off by default; add `--yes` to enable, `--remove --yes` to turn off) |
+| `lastlook claude` | Preview turning on Claude Code checks for `gh` commands and GitHub MCP PR/issue/comment tools (off by default; add `--yes` to enable, `--remove --yes` to turn off) |
 | `lastlook install`, `lastlook uninstall` | Turn it on or off for one project |
 
 ## When a project wants AI help credited
@@ -135,8 +135,12 @@ With `require`, credits are welcome and you get a reminder when none of the new 
   or Actions logs.
 - It does not see anything you write on GitHub itself, such as pull request descriptions, web edits and
   squash merges. Use `lastlook text` for descriptions, or `lastlook claude` to check `gh` publishing
-  commands from Claude Code before they run (it cannot expand shell variables, command substitutions or
-  scripts that call `gh`, and says so when it sees them).
+  commands and GitHub MCP PR, issue, comment and review tools from Claude Code before they run (it
+  cannot expand shell variables, command substitutions, `xargs` arguments, PowerShell splatting or
+  scripts that call `gh`, and says so when it sees them; existing installs need
+  `lastlook claude --remove --yes` and `lastlook claude --yes` to pick up the MCP matcher, and MCP
+  file-push/merge tools such as `create_or_update_file`, `push_files` and `merge_pull_request` are
+  not yet checked).
 - It cannot look inside videos, older `.doc` files or files with a password. In a push it searches them
   only for your username, and skips files over 10 MB. The report says so.
 - In a PDF, it cannot tell that a black box covers text that is still there, or read words in a scanned

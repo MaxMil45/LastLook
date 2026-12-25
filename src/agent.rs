@@ -46,15 +46,28 @@ struct HookInput {
     #[serde(default)]
     tool_name: String,
     #[serde(default)]
-    tool_input: ToolInput,
+    tool_input: Value,
     #[serde(default)]
     cwd: Option<String>,
 }
 
-#[derive(Deserialize, Default)]
-struct ToolInput {
-    #[serde(default)]
-    command: Option<String>,
+const GITHUB_MCP_TOOLS: &[&str] = &[
+    "create_pull_request",
+    "update_pull_request",
+    "create_issue",
+    "update_issue",
+    "issue_write",
+    "add_issue_comment",
+    "add_comment_to_pending_review",
+    "add_reply_to_pull_request_comment",
+    "pull_request_review_write",
+    "create_pull_request_review",
+];
+
+fn split_mcp_tool(tool_name: &str) -> Option<(&str, &str)> {
+    let rest = tool_name.strip_prefix("mcp__")?;
+    rest.rsplit_once("__")
+        .filter(|(server, tool)| !server.is_empty() && GITHUB_MCP_TOOLS.contains(tool))
 }
 
 #[derive(Serialize)]
@@ -107,10 +120,15 @@ pub fn run() {
 
 fn panic_fallback(raw: &[u8]) -> Option<String> {
     let input: HookInput = serde_json::from_slice(raw).ok()?;
+    if split_mcp_tool(&input.tool_name).is_some() {
+        return Some(notice_json(
+            "LastLook hit an internal error and did not check this GitHub MCP tool call.",
+        ));
+    }
     if !matches!(input.tool_name.as_str(), "Bash" | "PowerShell") {
         return None;
     }
-    let command = input.tool_input.command.as_deref()?;
+    let command = input.tool_input.get("command").and_then(Value::as_str)?;
     contains_gh_token(command)
         .then(|| notice_json("LastLook hit an internal error and did not check this gh command."))
 }
@@ -138,18 +156,6 @@ fn contains_gh_token(text: &str) -> bool {
 
 fn check_raw(raw: &[u8]) -> Option<String> {
     let input: HookInput = serde_json::from_slice(raw).ok()?;
-    let shell = match input.tool_name.as_str() {
-        "Bash" => Shell::Bash,
-        "PowerShell" => Shell::PowerShell,
-        _ => return None,
-    };
-    let command = input.tool_input.command.as_deref()?;
-    if command.trim().is_empty() {
-        return None;
-    }
-
-    // Fast path: parse the command line before touching disk, Git or settings.
-    let commands = shell::parse(shell, command);
     let base_cwd = input
         .cwd
         .as_deref()
@@ -158,17 +164,38 @@ fn check_raw(raw: &[u8]) -> Option<String> {
         .or_else(|| env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
 
+    if let Some((server, tool)) = split_mcp_tool(&input.tool_name) {
+        let target = extract_mcp_target(server, tool, &input.tool_input, &base_cwd)?;
+        return evaluate_targets(vec![target], "GitHub MCP tool call");
+    }
+
+    let shell = match input.tool_name.as_str() {
+        "Bash" => Shell::Bash,
+        "PowerShell" => Shell::PowerShell,
+        _ => return None,
+    };
+    let command = input.tool_input.get("command").and_then(Value::as_str)?;
+    if command.trim().is_empty() {
+        return None;
+    }
+
+    // Fast path: parse the command line before touching disk, Git or settings.
+    let commands = shell::parse(shell, command);
     let targets = extract_gh_targets(shell, &commands, &base_cwd);
     if targets.is_empty() {
         return None;
     }
 
+    evaluate_targets(targets, "gh command")
+}
+
+fn evaluate_targets(targets: Vec<GhTarget>, subject: &str) -> Option<String> {
     let personal = match config::personal() {
         Ok(personal) => personal,
         Err(_) => {
-            return Some(notice_json(
-                "LastLook did not check this gh command because its settings file could not be read.",
-            ));
+            return Some(notice_json(&format!(
+                "LastLook did not check this {subject} because its settings file could not be read."
+            )));
         }
     };
     let emails = Listed::new(&personal).ok();
@@ -221,12 +248,103 @@ fn check_raw(raw: &[u8]) -> Option<String> {
     }
 
     if !blocking.is_empty() {
-        return Some(deny_json(&format_deny(&blocking, &warnings)));
+        return Some(deny_json(&format_deny(subject, &blocking, &warnings)));
     }
     if !warnings.is_empty() || !unchecked.is_empty() {
-        return Some(notice_json(&format_notice(&warnings, &unchecked)));
+        return Some(notice_json(&format_notice(subject, &warnings, &unchecked)));
     }
     None
+}
+
+fn extract_mcp_target(
+    server: &str,
+    tool: &str,
+    input: &Value,
+    base_cwd: &Path,
+) -> Option<GhTarget> {
+    let map = input.as_object()?;
+    let is_github_server =
+        server.to_ascii_lowercase().contains("github") || server.eq_ignore_ascii_case("gh");
+    let repo = if is_github_server {
+        match (
+            map.get("owner").and_then(Value::as_str),
+            map.get("repo").and_then(Value::as_str),
+        ) {
+            (Some(owner), Some(repo)) if !owner.is_empty() && !repo.is_empty() => {
+                Some(format!("{owner}/{repo}"))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let mut target = GhTarget {
+        cwd: Some(clean_path(base_cwd)),
+        repo,
+        texts: Vec::new(),
+        unchecked: Vec::new(),
+    };
+
+    let has_title = matches!(
+        tool,
+        "create_pull_request"
+            | "update_pull_request"
+            | "create_issue"
+            | "update_issue"
+            | "issue_write"
+    );
+    if has_title && let Some(val) = map.get("title") {
+        match val.as_str() {
+            Some(s) if !s.is_empty() => target.texts.push(TextItem {
+                label: "title".into(),
+                text: s.to_string(),
+            }),
+            Some(_) => {}
+            None if !val.is_null() => target.unchecked.push("title was not text".into()),
+            None => {}
+        }
+    }
+
+    if let Some(val) = map.get("body") {
+        match val.as_str() {
+            Some(s) if !s.is_empty() => target.texts.push(TextItem {
+                label: "body".into(),
+                text: s.to_string(),
+            }),
+            Some(_) => {}
+            None if !val.is_null() => target.unchecked.push("body was not text".into()),
+            None => {}
+        }
+    } else if matches!(
+        tool,
+        "add_issue_comment" | "add_comment_to_pending_review" | "add_reply_to_pull_request_comment"
+    ) {
+        target
+            .unchecked
+            .push(format!("{tool} had no readable body text"));
+    }
+
+    if tool == "create_pull_request_review"
+        && let Some(comments) = map.get("comments").and_then(Value::as_array)
+    {
+        for (idx, comment) in comments.iter().enumerate() {
+            if let Some(body) = comment.get("body").and_then(Value::as_str)
+                && !body.is_empty()
+            {
+                target.texts.push(TextItem {
+                    label: format!("comments[{}].body", idx + 1),
+                    text: body.to_string(),
+                });
+            }
+        }
+    }
+
+    if target.texts.is_empty() && target.unchecked.is_empty() {
+        None
+    } else {
+        Some(target)
+    }
 }
 
 fn target_policy(
@@ -300,9 +418,9 @@ fn notice_json(message: &str) -> String {
     .unwrap_or_default()
 }
 
-fn format_deny(blocking: &[Finding], warnings: &[Finding]) -> String {
+fn format_deny(subject: &str, blocking: &[Finding], warnings: &[Finding]) -> String {
     let mut lines = vec![format!(
-        "LastLook blocked this gh command before it could publish ({}):",
+        "LastLook blocked this {subject} before it could publish ({}):",
         report::count(blocking.len(), "problem")
     )];
     for finding in blocking.iter().take(MAX_ITEMS_SHOWN) {
@@ -326,15 +444,15 @@ fn format_deny(blocking: &[Finding], warnings: &[Finding]) -> String {
             summarize_findings(warnings)
         ));
     }
-    lines.push("Fix the text and run the command again.".into());
+    lines.push("Fix the text and try again.".into());
     lines.join("\n")
 }
 
-fn format_notice(warnings: &[Finding], unchecked: &[String]) -> String {
+fn format_notice(subject: &str, warnings: &[Finding], unchecked: &[String]) -> String {
     let mut parts = Vec::new();
     if !warnings.is_empty() {
         parts.push(format!(
-            "LastLook warning on gh command (allowed through): {}.",
+            "LastLook warning on {subject} (allowed through): {}.",
             summarize_findings(warnings)
         ));
     }
@@ -345,7 +463,7 @@ fn format_notice(warnings: &[Finding], unchecked: &[String]) -> String {
             .map(|u| report::clean(u))
             .collect();
         parts.push(format!(
-            "LastLook did not check all text in this gh command: {}.",
+            "LastLook did not check all text in this {subject}: {}.",
             shown.join("; ")
         ));
     }
@@ -385,9 +503,24 @@ fn fix_hint(kind: Kind) -> &'static str {
 // Path normalization & in-command written file tracking
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 enum WrittenFile {
-    Known { text: String, dynamic: bool },
-    Unknown { reason: String },
+    Known {
+        text: String,
+        dynamic: bool,
+    },
+    /// Copied/moved from a file that was not modified earlier in this command.
+    /// Read lazily when `gh` actually uses the destination, so non-`gh` commands
+    /// do no extra disk I/O and later edits to the source do not hide what was copied.
+    FromDisk {
+        path: PathBuf,
+        display_source: String,
+        display_target: String,
+        via: String,
+    },
+    Unknown {
+        reason: String,
+    },
 }
 
 /// Maps Git Bash drive paths (`/c/foo` -> `C:\foo`) on Windows. Leaves `/tmp/...`
@@ -536,9 +669,18 @@ fn walk_commands(
             targets.push(target);
             continue;
         }
+        if let Some(target) = inspect_xargs_command(cmd, state) {
+            targets.push(target);
+            continue;
+        }
         // Inspect shell wrappers like `bash -c 'gh ...'`, `pwsh -Command 'gh ...'`, `eval 'gh ...'`.
+        // Also look inside `xargs ... bash -c 'gh ...'`.
+        let wrapper_words = match parse_xargs(state.shell, &cmd.words) {
+            Some(xargs) => &cmd.words[xargs.cmd_start..],
+            None => &cmd.words,
+        };
         if eval_depth < 4
-            && let Some((inner_shell, script)) = extract_eval_script(state.shell, &cmd.words)
+            && let Some((inner_shell, script)) = extract_eval_script(state.shell, wrapper_words)
         {
             match script {
                 EvalScript::Static(code) => {
@@ -647,22 +789,20 @@ fn extract_eval_script(shell: Shell, words: &[Word]) -> Option<(Shell, EvalScrip
 
 fn record_written_file(cmd: &Command, state: &mut WalkState) {
     // 1. Shell stdout redirection (`>`, `>>`, `>|`)
-    if let Some(redir) = &cmd.stdout_redirect {
-        if !redir.dynamic
-            && let Some(full) = resolve_path(state.shell, &redir.path, state.cwd.as_deref())
-        {
-            let key = path_key(&full);
-            let content = static_stdout_of(state.shell, cmd);
-            store_written(
-                &mut state.written,
-                key,
-                &full,
-                &redir.path,
-                redir.append,
-                content,
-            );
-        }
-        return;
+    if let Some(redir) = &cmd.stdout_redirect
+        && !redir.dynamic
+        && let Some(full) = resolve_path(state.shell, &redir.path, state.cwd.as_deref())
+    {
+        let key = path_key(&full);
+        let content = static_stdout_of(state.shell, cmd);
+        store_written(
+            &mut state.written,
+            key,
+            &full,
+            &redir.path,
+            redir.append,
+            content,
+        );
     }
 
     let Some(idx) = skip_command_prefixes(state.shell, &cmd.words) else {
@@ -676,39 +816,84 @@ fn record_written_file(cmd: &Command, state: &mut WalkState) {
     }
     let rest = &cmd.words[idx + 1..];
 
-    // 2. Bash `tee [-a] file...`
-    if state.shell == Shell::Bash && prog.text == "tee" {
-        let mut append = false;
-        let mut paths = Vec::new();
-        for w in rest {
-            if !w.is_dynamic() && matches!(w.text.as_str(), "-a" | "--append") {
-                append = true;
-            } else if !w.text.starts_with('-') {
-                paths.push(w);
+    // 2. Bash `tee [-a] file...` and file-replacing commands (`cp`, `mv`, `install`, `ln`, `sed -i`, ...)
+    if state.shell == Shell::Bash {
+        let base = prog.text.rsplit(['/', '\\']).next().unwrap_or(&prog.text);
+        if base == "tee" {
+            let mut append = false;
+            let mut paths = Vec::new();
+            for w in rest {
+                if !w.is_dynamic() && matches!(w.text.as_str(), "-a" | "--append") {
+                    append = true;
+                } else if !w.text.starts_with('-') {
+                    paths.push(w);
+                }
             }
-        }
-        let content = static_input_text(cmd.stdin.as_ref());
-        for p in paths {
-            if !p.is_dynamic()
-                && let Some(full) = resolve_path(state.shell, &p.text, state.cwd.as_deref())
-            {
-                let key = path_key(&full);
-                store_written(
-                    &mut state.written,
-                    key,
-                    &full,
-                    &p.text,
-                    append,
-                    content.clone(),
-                );
+            let content = static_input_text(cmd.stdin.as_ref());
+            for p in paths {
+                if !p.is_dynamic()
+                    && let Some(full) = resolve_path(state.shell, &p.text, state.cwd.as_deref())
+                {
+                    let key = path_key(&full);
+                    store_written(
+                        &mut state.written,
+                        key,
+                        &full,
+                        &p.text,
+                        append,
+                        content.clone(),
+                    );
+                }
             }
+            return;
         }
-        return;
+        if matches!(base, "cp" | "mv" | "install" | "ln") {
+            record_bash_file_transfer(state, base, rest);
+            return;
+        }
+        if matches!(base, "sed" | "perl") {
+            record_in_place_edit(state, base, rest);
+            return;
+        }
+        if matches!(base, "dd" | "curl" | "wget" | "truncate") {
+            record_bash_output_flag_write(state, base, rest);
+            return;
+        }
     }
 
-    // 3. PowerShell `Set-Content` / `sc`, `Add-Content` / `ac`, `Out-File`, `Tee-Object`
+    // 3. PowerShell `Set-Content` / `sc`, `Add-Content` / `ac`, `Out-File`, `Tee-Object`,
+    //    `Copy-Item` / `cp` / `cpi`, `Move-Item` / `mv` / `mi`, `Rename-Item` / `ren` / `rni`,
+    //    `New-Item` / `ni`, `Clear-Content` / `clc`
     if state.shell == Shell::PowerShell {
         let name = prog.text.as_str();
+        if name.eq_ignore_ascii_case("Copy-Item")
+            || name.eq_ignore_ascii_case("cp")
+            || name.eq_ignore_ascii_case("cpi")
+            || name.eq_ignore_ascii_case("Move-Item")
+            || name.eq_ignore_ascii_case("mv")
+            || name.eq_ignore_ascii_case("mi")
+        {
+            let is_move = name.eq_ignore_ascii_case("Move-Item")
+                || name.eq_ignore_ascii_case("mv")
+                || name.eq_ignore_ascii_case("mi");
+            record_ps_file_transfer(state, name, rest, is_move);
+            return;
+        }
+        if name.eq_ignore_ascii_case("Rename-Item")
+            || name.eq_ignore_ascii_case("ren")
+            || name.eq_ignore_ascii_case("rni")
+        {
+            record_ps_rename(state, name, rest);
+            return;
+        }
+        if name.eq_ignore_ascii_case("Clear-Content") || name.eq_ignore_ascii_case("clc") {
+            record_ps_clear_content(state, rest);
+            return;
+        }
+        if name.eq_ignore_ascii_case("New-Item") || name.eq_ignore_ascii_case("ni") {
+            record_ps_new_item(state, rest);
+            return;
+        }
         let append = name.eq_ignore_ascii_case("Add-Content") || name.eq_ignore_ascii_case("ac");
         let is_writer = append
             || name.eq_ignore_ascii_case("Set-Content")
@@ -781,6 +966,522 @@ fn record_written_file(cmd: &Command, state: &mut WalkState) {
     }
 }
 
+fn record_bash_file_transfer(state: &mut WalkState, prog: &str, args: &[Word]) {
+    let mut target_dir: Option<Word> = None;
+    let mut positionals: Vec<&Word> = Vec::new();
+    let mut end_of_flags = false;
+    let mut is_symlink = false;
+    let mut i = 0;
+    while i < args.len() {
+        let w = &args[i];
+        if !end_of_flags
+            && let Some(dir) = w.text.strip_prefix("--target-directory=")
+            && !w.is_dynamic_at_or_before("--target-directory=".len() - 1)
+        {
+            target_dir = Some(Word {
+                text: dir.to_string(),
+                dynamic_from: w
+                    .dynamic_from
+                    .map(|at| at.saturating_sub("--target-directory=".len())),
+                quoted: w.quoted,
+            });
+            i += 1;
+            continue;
+        }
+        if !end_of_flags && !w.is_dynamic() {
+            if w.text == "--" {
+                end_of_flags = true;
+                i += 1;
+                continue;
+            }
+            if matches!(w.text.as_str(), "-t" | "--target-directory") {
+                target_dir = args.get(i + 1).cloned();
+                i += 2;
+                continue;
+            }
+            if prog == "ln" && matches!(w.text.as_str(), "-s" | "--symbolic") {
+                is_symlink = true;
+                i += 1;
+                continue;
+            }
+            if prog == "ln"
+                && w.text.starts_with('-')
+                && !w.text.starts_with("--")
+                && w.text.contains('s')
+            {
+                is_symlink = true;
+                i += 1;
+                continue;
+            }
+            let takes_value = matches!(w.text.as_str(), "-S" | "--suffix")
+                || (prog == "install"
+                    && matches!(
+                        w.text.as_str(),
+                        "-o" | "--owner" | "-g" | "--group" | "-m" | "--mode"
+                    ));
+            if takes_value {
+                i += 2;
+                continue;
+            }
+            if w.text.starts_with('-') && w.text != "-" {
+                i += 1;
+                continue;
+            }
+        }
+        positionals.push(w);
+        i += 1;
+    }
+
+    if let Some(dir) = &target_dir {
+        if !positionals.is_empty() {
+            record_file_transfer(
+                state,
+                prog,
+                &positionals,
+                dir,
+                true,
+                prog == "mv",
+                is_symlink,
+            );
+        }
+        return;
+    }
+    if positionals.len() < 2 {
+        return;
+    }
+    let (sources, dest) = positionals.split_at(positionals.len() - 1);
+    record_file_transfer(
+        state,
+        prog,
+        sources,
+        dest[0],
+        sources.len() > 1,
+        prog == "mv",
+        is_symlink,
+    );
+}
+
+fn record_in_place_edit(state: &mut WalkState, prog: &str, args: &[Word]) {
+    let mut in_place = false;
+    let mut has_explicit_expr = false;
+    let mut positionals: Vec<&Word> = Vec::new();
+    let mut end_of_flags = false;
+    let mut i = 0;
+    while i < args.len() {
+        let w = &args[i];
+        if !end_of_flags && !w.is_dynamic() {
+            if w.text == "--" {
+                end_of_flags = true;
+                i += 1;
+                continue;
+            }
+            if w.text == "-i"
+                || w.text.starts_with("--in-place")
+                || (w.text.starts_with("-i") && !w.text.starts_with("--"))
+            {
+                in_place = true;
+                i += 1;
+                continue;
+            }
+            if matches!(w.text.as_str(), "-e" | "-f" | "--expression" | "--file") {
+                has_explicit_expr = true;
+                i += 2;
+                continue;
+            }
+            if w.text.starts_with('-') {
+                i += 1;
+                continue;
+            }
+        }
+        positionals.push(w);
+        i += 1;
+    }
+    if !in_place {
+        return;
+    }
+    let files = if has_explicit_expr {
+        positionals.as_slice()
+    } else if positionals.len() >= 2 {
+        &positionals[1..]
+    } else {
+        return;
+    };
+    for file in files {
+        if !file.is_dynamic()
+            && let Some(full) = resolve_path(state.shell, &file.text, state.cwd.as_deref())
+        {
+            state.written.insert(
+                path_key(&full),
+                WrittenFile::Unknown {
+                    reason: format!(
+                        "{} is modified in place earlier in this command by {prog}",
+                        file.text
+                    ),
+                },
+            );
+        }
+    }
+}
+
+fn record_bash_output_flag_write(state: &mut WalkState, prog: &str, args: &[Word]) {
+    let mut targets: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let w = &args[i];
+        if prog == "dd" {
+            if let Some(out) = w.text.strip_prefix("of=")
+                && !w.is_dynamic_at_or_before(2)
+                && !out.is_empty()
+                && !w.is_dynamic()
+            {
+                targets.push(out);
+            }
+        } else if prog == "curl" {
+            if !w.is_dynamic() && matches!(w.text.as_str(), "-o" | "--output") {
+                if let Some(next) = args.get(i + 1)
+                    && !next.is_dynamic()
+                {
+                    targets.push(&next.text);
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(out) = w.text.strip_prefix("--output=")
+                && !w.is_dynamic()
+                && !out.is_empty()
+            {
+                targets.push(out);
+            }
+        } else if prog == "wget" {
+            if !w.is_dynamic() && matches!(w.text.as_str(), "-O" | "--output-document") {
+                if let Some(next) = args.get(i + 1)
+                    && !next.is_dynamic()
+                {
+                    targets.push(&next.text);
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(out) = w.text.strip_prefix("--output-document=")
+                && !w.is_dynamic()
+                && !out.is_empty()
+            {
+                targets.push(out);
+            }
+        } else if prog == "truncate" {
+            if !w.is_dynamic() && matches!(w.text.as_str(), "-s" | "--size" | "-r" | "--reference")
+            {
+                i += 2;
+                continue;
+            }
+            if !w.is_dynamic() && !w.text.starts_with('-') {
+                targets.push(&w.text);
+            }
+        }
+        i += 1;
+    }
+    for raw in targets {
+        if raw != "-"
+            && let Some(full) = resolve_path(state.shell, raw, state.cwd.as_deref())
+        {
+            state.written.insert(
+                path_key(&full),
+                WrittenFile::Unknown {
+                    reason: format!(
+                        "{raw} is written earlier in this command by {prog}, which LastLook cannot read"
+                    ),
+                },
+            );
+        }
+    }
+}
+
+fn record_ps_file_transfer(state: &mut WalkState, prog: &str, args: &[Word], is_move: bool) {
+    let mut src: Option<&Word> = None;
+    let mut dst: Option<&Word> = None;
+    let mut positionals: Vec<&Word> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let w = &args[i];
+        if !w.is_dynamic() && w.text.starts_with('-') {
+            if w.text.eq_ignore_ascii_case("-Path") || w.text.eq_ignore_ascii_case("-LiteralPath") {
+                src = args.get(i + 1);
+                i += 2;
+                continue;
+            }
+            if w.text.eq_ignore_ascii_case("-Destination") {
+                dst = args.get(i + 1);
+                i += 2;
+                continue;
+            }
+            if w.text.eq_ignore_ascii_case("-Filter")
+                || w.text.eq_ignore_ascii_case("-Include")
+                || w.text.eq_ignore_ascii_case("-Exclude")
+                || w.text.eq_ignore_ascii_case("-Credential")
+                || w.text.eq_ignore_ascii_case("-Scope")
+            {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        positionals.push(w);
+        i += 1;
+    }
+    let mut pos = positionals.into_iter();
+    let src_word = src.or_else(|| pos.next());
+    let dst_word = dst.or_else(|| pos.next());
+    if let (Some(s), Some(d)) = (src_word, dst_word) {
+        record_file_transfer(state, prog, &[s], d, false, is_move, false);
+    }
+}
+
+fn record_ps_rename(state: &mut WalkState, prog: &str, args: &[Word]) {
+    let mut src: Option<&Word> = None;
+    let mut new_name: Option<&Word> = None;
+    let mut positionals: Vec<&Word> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let w = &args[i];
+        if !w.is_dynamic() && w.text.starts_with('-') {
+            if w.text.eq_ignore_ascii_case("-Path") || w.text.eq_ignore_ascii_case("-LiteralPath") {
+                src = args.get(i + 1);
+                i += 2;
+                continue;
+            }
+            if w.text.eq_ignore_ascii_case("-NewName") {
+                new_name = args.get(i + 1);
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        positionals.push(w);
+        i += 1;
+    }
+    let mut pos = positionals.into_iter();
+    let Some(s) = src.or_else(|| pos.next()) else {
+        return;
+    };
+    let Some(n) = new_name.or_else(|| pos.next()) else {
+        return;
+    };
+    if s.is_dynamic() || n.is_dynamic() {
+        return;
+    }
+    let Some(src_full) = resolve_path(state.shell, &s.text, state.cwd.as_deref()) else {
+        return;
+    };
+    let dst_full = clean_path(&src_full.parent().unwrap_or(Path::new(".")).join(&n.text));
+    let src_key = path_key(&src_full);
+    let dst_key = path_key(&dst_full);
+    let entry = match state.written.get(&src_key).cloned() {
+        Some(WrittenFile::Unknown { .. }) => WrittenFile::Unknown {
+            reason: format!(
+                "{} was renamed earlier in this command by {prog} with content LastLook cannot read",
+                n.text
+            ),
+        },
+        Some(other) => other,
+        None => WrittenFile::FromDisk {
+            path: src_full.clone(),
+            display_source: s.text.clone(),
+            display_target: n.text.clone(),
+            via: prog.to_string(),
+        },
+    };
+    state.written.insert(dst_key.clone(), entry);
+    if src_key != dst_key {
+        state.written.insert(
+            src_key,
+            WrittenFile::Unknown {
+                reason: format!("{} was renamed earlier in this command by {prog}", s.text),
+            },
+        );
+    }
+}
+
+fn record_ps_clear_content(state: &mut WalkState, args: &[Word]) {
+    let mut path_word: Option<&Word> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let w = &args[i];
+        if !w.is_dynamic() && w.text.starts_with('-') {
+            if w.text.eq_ignore_ascii_case("-Path") || w.text.eq_ignore_ascii_case("-LiteralPath") {
+                path_word = args.get(i + 1);
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if path_word.is_none() {
+            path_word = Some(w);
+        }
+        i += 1;
+    }
+    if let Some(p) = path_word
+        && !p.is_dynamic()
+        && let Some(full) = resolve_path(state.shell, &p.text, state.cwd.as_deref())
+    {
+        state.written.insert(
+            path_key(&full),
+            WrittenFile::Known {
+                text: String::new(),
+                dynamic: false,
+            },
+        );
+    }
+}
+
+fn record_ps_new_item(state: &mut WalkState, args: &[Word]) {
+    let mut path_word: Option<&Word> = None;
+    let mut value_word: Option<&Word> = None;
+    let mut is_dir = false;
+    let mut i = 0;
+    while i < args.len() {
+        let w = &args[i];
+        if !w.is_dynamic() && w.text.starts_with('-') {
+            if w.text.eq_ignore_ascii_case("-Path") || w.text.eq_ignore_ascii_case("-Name") {
+                path_word = args.get(i + 1);
+                i += 2;
+                continue;
+            }
+            if w.text.eq_ignore_ascii_case("-Value") {
+                value_word = args.get(i + 1);
+                i += 2;
+                continue;
+            }
+            if w.text.eq_ignore_ascii_case("-ItemType") {
+                if let Some(t) = args.get(i + 1)
+                    && t.text.eq_ignore_ascii_case("Directory")
+                {
+                    is_dir = true;
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if path_word.is_none() {
+            path_word = Some(w);
+        }
+        i += 1;
+    }
+    if is_dir {
+        return;
+    }
+    if let Some(p) = path_word
+        && !p.is_dynamic()
+        && let Some(full) = resolve_path(state.shell, &p.text, state.cwd.as_deref())
+    {
+        let content = value_word
+            .map(|v| (v.text.clone(), v.is_dynamic()))
+            .unwrap_or_else(|| (String::new(), false));
+        store_written(
+            &mut state.written,
+            path_key(&full),
+            &full,
+            &p.text,
+            false,
+            Some(content),
+        );
+    }
+}
+
+fn record_file_transfer(
+    state: &mut WalkState,
+    prog: &str,
+    sources: &[&Word],
+    dest_word: &Word,
+    force_dir: bool,
+    is_move: bool,
+    is_symlink: bool,
+) {
+    if dest_word.is_dynamic() {
+        return;
+    }
+    let Some(dest_full) = resolve_path(state.shell, &dest_word.text, state.cwd.as_deref()) else {
+        return;
+    };
+    let dest_is_dir = force_dir || dest_word.text.ends_with(['/', '\\']) || dest_full.is_dir();
+
+    for src in sources {
+        let is_glob = !src.quoted && src.text.contains(['*', '?', '[']);
+        if src.is_dynamic() || is_glob {
+            if !dest_is_dir {
+                state.written.insert(
+                    path_key(&dest_full),
+                    WrittenFile::Unknown {
+                        reason: format!(
+                            "{} is replaced earlier in this command by {prog} with content LastLook cannot read",
+                            dest_word.text
+                        ),
+                    },
+                );
+            }
+            continue;
+        }
+        let src_name = Path::new(&src.text).file_name();
+        let (target_full, display_target) = if dest_is_dir {
+            let Some(name) = src_name else {
+                continue;
+            };
+            let base = dest_word.text.trim_end_matches(['/', '\\']);
+            (
+                clean_path(&dest_full.join(name)),
+                format!("{base}/{}", name.to_string_lossy()),
+            )
+        } else {
+            (dest_full.clone(), dest_word.text.clone())
+        };
+        let src_base = if is_symlink {
+            target_full.parent()
+        } else {
+            state.cwd.as_deref()
+        };
+        let Some(src_full) = resolve_path(state.shell, &src.text, src_base) else {
+            state.written.insert(
+                path_key(&target_full),
+                WrittenFile::Unknown {
+                    reason: format!(
+                        "{display_target} is replaced earlier in this command by {prog} with content LastLook cannot read"
+                    ),
+                },
+            );
+            continue;
+        };
+        let src_key = path_key(&src_full);
+        let target_key = path_key(&target_full);
+        let entry = match state.written.get(&src_key).cloned() {
+            Some(WrittenFile::Unknown { .. }) => WrittenFile::Unknown {
+                reason: format!(
+                    "{display_target} is replaced earlier in this command by {prog} with content LastLook cannot read"
+                ),
+            },
+            Some(other) => other,
+            None => WrittenFile::FromDisk {
+                path: src_full.clone(),
+                display_source: src.text.clone(),
+                display_target,
+                via: prog.to_string(),
+            },
+        };
+        state.written.insert(target_key.clone(), entry);
+        if is_move && src_key != target_key {
+            state.written.insert(
+                src_key,
+                WrittenFile::Unknown {
+                    reason: format!("{} was moved earlier in this command by {prog}", src.text),
+                },
+            );
+        }
+    }
+}
+
 fn store_written(
     written: &mut HashMap<String, WrittenFile>,
     key: String,
@@ -800,13 +1501,15 @@ fn store_written(
                         text = format!("{prev}\n{text}");
                         dynamic |= *prev_dyn;
                     }
+                    Some(WrittenFile::FromDisk { path, .. }) => match read_disk_text(path) {
+                        Ok(old) => text = format!("{old}\n{text}"),
+                        Err(_) => dynamic = true,
+                    },
                     Some(WrittenFile::Unknown { .. }) => {
                         dynamic = true;
                     }
                     None => {
-                        if let Ok(bytes) = fs::read(full)
-                            && let Some(old) = scan::decode(&bytes)
-                        {
+                        if let Ok(old) = read_disk_text(full) {
                             text = format!("{old}\n{text}");
                         }
                     }
@@ -1025,6 +1728,196 @@ fn skip_command_prefixes(shell: Shell, words: &[Word]) -> Option<usize> {
     None
 }
 
+struct XargsInfo<'a> {
+    replace: Option<&'a str>,
+    cmd_start: usize,
+}
+
+fn parse_xargs(shell: Shell, words: &[Word]) -> Option<XargsInfo<'_>> {
+    let idx = skip_command_prefixes(shell, words)?;
+    let w = words.get(idx)?;
+    if w.is_dynamic() {
+        return None;
+    }
+    let base = w.text.rsplit(['/', '\\']).next().unwrap_or(&w.text);
+    if base != "xargs" && !base.eq_ignore_ascii_case("xargs.exe") {
+        return None;
+    }
+
+    let mut i = idx + 1;
+    let mut replace: Option<&str> = None;
+    while i < words.len() {
+        let arg = &words[i];
+        if arg.is_dynamic() {
+            return None;
+        }
+        let a = arg.text.as_str();
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if !a.starts_with('-') || a == "-" {
+            break;
+        }
+        if a == "-I" {
+            replace = words.get(i + 1).map(|w| w.text.as_str());
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("-I") {
+            replace = Some(rest);
+            i += 1;
+            continue;
+        }
+        if a == "-i" || a == "--replace" {
+            replace = Some("{}");
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("-i") {
+            replace = Some(if rest.is_empty() { "{}" } else { rest });
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("--replace=") {
+            replace = Some(if rest.is_empty() { "{}" } else { rest });
+            i += 1;
+            continue;
+        }
+        if matches!(
+            a,
+            "-a" | "--arg-file"
+                | "-d"
+                | "--delimiter"
+                | "-E"
+                | "-L"
+                | "--max-lines"
+                | "-n"
+                | "--max-args"
+                | "-P"
+                | "--max-procs"
+                | "-s"
+                | "--max-chars"
+                | "--process-slot-var"
+        ) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    (i < words.len()).then_some(XargsInfo {
+        replace,
+        cmd_start: i,
+    })
+}
+
+fn inspect_xargs_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
+    let xargs = parse_xargs(state.shell, &cmd.words)?;
+    let mut effective_words = cmd.words[xargs.cmd_start..].to_vec();
+    if let Some(repl) = xargs.replace.filter(|r| !r.is_empty()) {
+        for w in &mut effective_words {
+            if let Some(pos) = w.text.find(repl) {
+                w.mark_dynamic_at(pos);
+            }
+        }
+    }
+    let gh_idx = find_gh_index(state.shell, &effective_words)?;
+    if effective_words[gh_idx + 1..]
+        .iter()
+        .any(|w| !w.is_dynamic() && matches!(w.text.as_str(), "--help" | "-h"))
+    {
+        return None;
+    }
+
+    let mut effective_cmd = cmd.clone();
+    effective_cmd.words = effective_words;
+    effective_cmd.stdin = None; // stdin feeds xargs arguments, not gh's own stdin.
+
+    let inspected = inspect_gh_command(&effective_cmd, state);
+    if xargs.replace.is_some() {
+        return inspected;
+    }
+
+    let read_only = is_known_read_only_gh(&effective_cmd.words[gh_idx + 1..]);
+    if read_only && inspected.is_none() {
+        return None;
+    }
+
+    let note = "xargs passes arguments to gh from standard input, which LastLook does not evaluate"
+        .to_string();
+    match inspected {
+        Some(mut target) => {
+            target.unchecked.push(note);
+            Some(target)
+        }
+        None => Some(GhTarget {
+            cwd: state.cwd.clone(),
+            repo: None,
+            texts: Vec::new(),
+            unchecked: vec![note],
+        }),
+    }
+}
+
+fn is_known_read_only_gh(args: &[Word]) -> bool {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let w = &args[i];
+        if w.is_dynamic() {
+            return false;
+        }
+        if matches!(w.text.as_str(), "-R" | "--repo") {
+            i += 2;
+            continue;
+        }
+        if w.text.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        positional.push(&w.text);
+        if positional.len() == 2 {
+            break;
+        }
+        i += 1;
+    }
+    if positional.first() == Some(&"api") {
+        let mut method: Option<&str> = None;
+        let mut j = 0;
+        while j < args.len() {
+            let w = &args[j];
+            if w.is_dynamic() {
+                return false;
+            }
+            if matches!(w.text.as_str(), "-X" | "--method") {
+                method = args.get(j + 1).map(|v| v.text.as_str());
+                j += 2;
+                continue;
+            }
+            if let Some(m) = w.text.strip_prefix("--method=") {
+                method = Some(m);
+            } else if let Some(m) = w.text.strip_prefix("-X") {
+                method = Some(m);
+            }
+            j += 1;
+        }
+        return method
+            .is_some_and(|m| m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD"));
+    }
+    matches!(
+        positional.as_slice(),
+        [
+            "auth" | "status" | "version" | "completion" | "config" | "help",
+            ..,
+        ] | ["pr", "list" | "view" | "status" | "checks" | "diff"]
+            | ["issue", "list" | "view" | "status"]
+            | ["release", "list" | "view"]
+            | ["repo", "list" | "view"]
+            | ["gist", "list" | "view"]
+    )
+}
+
 fn find_gh_index(shell: Shell, words: &[Word]) -> Option<usize> {
     let idx = skip_command_prefixes(shell, words)?;
     let w = words.get(idx)?;
@@ -1109,7 +2002,7 @@ fn inspect_gh_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
     let first = group?;
     if first.is_dynamic() {
         target.unchecked.push(
-            "gh subcommand uses a shell variable or command substitution, which LastLook does not expand"
+            "gh subcommand uses a shell variable, splat or command substitution, which LastLook does not expand"
                 .into(),
         );
         return Some(target);
@@ -1125,7 +2018,7 @@ fn inspect_gh_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
                 "pr" | "issue" | "release" | "gist" | "repo"
             ) {
                 target.unchecked.push(format!(
-                    "gh {} subcommand uses a shell variable or command substitution, which LastLook does not expand",
+                    "gh {} subcommand uses a shell variable, splat or command substitution, which LastLook does not expand",
                     first.text
                 ));
                 return Some(target);
@@ -1366,6 +2259,18 @@ fn push_stdin(
     }
 }
 
+fn read_disk_text(full: &Path) -> Result<String, &'static str> {
+    let meta = fs::metadata(full).map_err(|_| "could not be read")?;
+    if !meta.is_file() {
+        return Err("is not a regular file");
+    }
+    if meta.len() > MAX_FILE {
+        return Err("is over 10 MB and was skipped");
+    }
+    let bytes = fs::read(full).map_err(|_| "could not be read")?;
+    scan::decode(&bytes).ok_or("is not plain text")
+}
+
 fn read_and_push_file(
     flag: &str,
     raw_path: &str,
@@ -1402,6 +2307,29 @@ fn read_and_push_file(
                     ));
                 }
             }
+            WrittenFile::FromDisk {
+                path,
+                display_source,
+                display_target,
+                via,
+            } => match read_disk_text(path) {
+                Ok(decoded) => {
+                    let text = if json_mode {
+                        extract_json_strings(&decoded).unwrap_or(decoded)
+                    } else {
+                        decoded
+                    };
+                    target.texts.push(TextItem {
+                        label: raw_path.to_string(),
+                        text,
+                    });
+                }
+                Err(why) => {
+                    target.unchecked.push(format!(
+                        "{display_target} was replaced earlier in this command by {via} from {display_source}, which {why}"
+                    ));
+                }
+            },
             WrittenFile::Unknown { reason } => {
                 target.unchecked.push(reason.clone());
             }
@@ -1409,35 +2337,12 @@ fn read_and_push_file(
         return;
     }
 
-    let Ok(meta) = fs::metadata(&full) else {
-        target
-            .unchecked
-            .push(format!("{flag} {raw_path} could not be read"));
-        return;
-    };
-    if !meta.is_file() {
-        target
-            .unchecked
-            .push(format!("{flag} {raw_path} is not a regular file"));
-        return;
-    }
-    if meta.len() > MAX_FILE {
-        target
-            .unchecked
-            .push(format!("{flag} {raw_path} is over 10 MB and was skipped"));
-        return;
-    }
-    let Ok(bytes) = fs::read(&full) else {
-        target
-            .unchecked
-            .push(format!("{flag} {raw_path} could not be read"));
-        return;
-    };
-    let Some(decoded) = scan::decode(&bytes) else {
-        target
-            .unchecked
-            .push(format!("{flag} {raw_path} is not plain text"));
-        return;
+    let decoded = match read_disk_text(&full) {
+        Ok(text) => text,
+        Err(why) => {
+            target.unchecked.push(format!("{flag} {raw_path} {why}"));
+            return;
+        }
     };
     let text = if json_mode {
         extract_json_strings(&decoded).unwrap_or(decoded)
@@ -1515,6 +2420,32 @@ fn extract_standard_flags(
                     push_file_value(&flag, val, stdin, state, false, target);
                     continue;
                 }
+                if skip_non_text_flag(
+                    state.shell,
+                    args,
+                    &mut i,
+                    bools,
+                    &[
+                        (&["--base"], Some('B')),
+                        (&["--head"], Some('H')),
+                        (&["--milestone"], Some('m')),
+                        (
+                            &["--assignee", "--add-assignee", "--remove-assignee"],
+                            Some('a'),
+                        ),
+                        (&["--label", "--add-label", "--remove-label"], Some('l')),
+                        (
+                            &["--reviewer", "--add-reviewer", "--remove-reviewer"],
+                            Some('r'),
+                        ),
+                        (
+                            &["--project", "--add-project", "--remove-project"],
+                            Some('p'),
+                        ),
+                    ],
+                ) {
+                    continue;
+                }
             }
             GhAction::BodyOnly => {
                 if let Some((flag, val)) =
@@ -1555,12 +2486,30 @@ fn extract_standard_flags(
                     push_inline_value(&flag, val, target);
                     continue;
                 }
+                if skip_non_text_flag(
+                    state.shell,
+                    args,
+                    &mut i,
+                    bools,
+                    &[(&["--match-head-commit"], None)],
+                ) {
+                    continue;
+                }
             }
             GhAction::CommentFlag => {
                 if let Some((flag, val)) =
                     take_flag_value(args, &mut i, &["--comment"], Some('c'), bools)
                 {
                     push_inline_value(&flag, val, target);
+                    continue;
+                }
+                if skip_non_text_flag(
+                    state.shell,
+                    args,
+                    &mut i,
+                    bools,
+                    &[(&["--reason"], Some('r'))],
+                ) {
                     continue;
                 }
             }
@@ -1583,6 +2532,15 @@ fn extract_standard_flags(
                     push_file_value(&flag, val, stdin, state, false, target);
                     continue;
                 }
+                if skip_non_text_flag(
+                    state.shell,
+                    args,
+                    &mut i,
+                    bools,
+                    &[(&["--target", "--discussion-category"], None)],
+                ) {
+                    continue;
+                }
             }
             GhAction::RepoDesc => {
                 if let Some((flag, val)) =
@@ -1591,18 +2549,64 @@ fn extract_standard_flags(
                     push_inline_value(&flag, val, target);
                     continue;
                 }
+                if skip_non_text_flag(
+                    state.shell,
+                    args,
+                    &mut i,
+                    bools,
+                    &[(
+                        &[
+                            "--homepage",
+                            "--license",
+                            "--gitignore",
+                            "--team",
+                            "--source",
+                            "--remote",
+                            "--default-branch",
+                        ],
+                        None,
+                    )],
+                ) {
+                    continue;
+                }
             }
             GhAction::GistCreate | GhAction::GistEdit | GhAction::Api => unreachable!(),
         }
 
         if args[i].is_dynamic() {
             target.unchecked.push(
-                "an argument uses a shell variable or command substitution, which LastLook does not expand"
+                "an argument uses a shell variable, splat or command substitution, which LastLook does not expand"
                     .into(),
             );
         }
         i += 1;
     }
+}
+
+/// Consumes a flag whose value cannot contain published prose (such as `--match-head-commit`).
+/// PowerShell splatting (`@args`) is NOT skipped because a splat can expand into text flags.
+fn skip_non_text_flag(
+    shell: Shell,
+    args: &[Word],
+    idx: &mut usize,
+    bools: &[char],
+    flags: &[(&[&str], Option<char>)],
+) -> bool {
+    let saved = *idx;
+    for &(long, short) in flags {
+        if let Some((_, val)) = take_flag_value(args, idx, long, short, bools) {
+            if let Some(v) = val
+                && shell == Shell::PowerShell
+                && v.dynamic
+                && v.text.starts_with('@')
+            {
+                *idx = saved;
+                return false;
+            }
+            return true;
+        }
+    }
+    false
 }
 
 fn extract_gist_create(
@@ -1682,9 +2686,18 @@ fn extract_gist_edit(args: &[Word], state: &WalkState, target: &mut GhTarget) {
             push_file_value(&flag, val, None, state, false, target);
             continue;
         }
+        if skip_non_text_flag(
+            state.shell,
+            args,
+            &mut i,
+            bools,
+            &[(&["--filename", "--remove"], Some('f'))],
+        ) {
+            continue;
+        }
         if args[i].is_dynamic() {
             target.unchecked.push(
-                "an argument uses a shell variable or command substitution, which LastLook does not expand"
+                "an argument uses a shell variable, splat or command substitution, which LastLook does not expand"
                     .into(),
             );
         }
