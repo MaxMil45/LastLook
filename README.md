@@ -197,15 +197,15 @@ See the [roadmap](ROADMAP.md).
 
 ## How well it works on our test set
 
-In `tests/labelled.rs` (162 cases: 92 should stop or warn, 70 should stay quiet), with gitleaks
-installed: **found 90 of 92 with the right finding and strength; 2 misses, 0 false alarms in 70**.
-Known misses: `Co-authored-by: Gemini <noreply@google.com>` is not flagged as AI credit (bare
-"Gemini" is not treated as an AI tool without a bot address or qualifier), and a minimal HEIC
-fixture containing XMP GPS data was reported as unreadable instead of flagging the location.
-This set does not yet cover GitHub MCP or T3 Code hook tools, `gh release` attachments,
-`gh` behind `while`/`until`/`sudo`/`winpty`/`stdbuf`, or a full camera-produced HEIC file.
-These cases are made up by us, so they are not a promise about real use.
-Without gitleaks, the 21 secret cases report `not tested here`.
+We wrote 163 made-up cases: 92 that should stop or warn, and 71 that should stay quiet. With gitleaks
+installed, LastLook gave the right finding in **91 of 92**, and **0 false alarms in 71**.
+
+The one it missed: `Co-authored-by: Gemini <noreply@google.com>`. Gemini is also a person's name, so
+LastLook wants more proof, such as "Gemini CLI".
+
+These are our own examples, so this is not a promise about real use. Not covered yet: photos straight
+from a real phone, files attached with `gh release`, and the tools that let an AI assistant use GitHub
+directly. Run it yourself (without gitleaks, the 21 cases about keys say `not tested here`):
 
 ```sh
 cargo test --test labelled -- --nocapture

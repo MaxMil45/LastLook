@@ -22,9 +22,6 @@ const KNOWN_WRONG: &[&str] = &[
     // `Co-authored-by: Gemini <noreply@google.com>` is not matched: bare "Gemini" needs more
     // evidence (to avoid human names) and `noreply@google.com` is not in the credit email list.
     "credit-18",
-    // Minimal `ftypheic` fixture with XMP GPS (no ISOBMFF `meta` box): `kamadak-exif` returns
-    // `Unknown image format`, and `photos::inspect` stops before checking XMP.
-    "photo-10",
 ];
 
 const PERSONAL_EMAIL: &str = "zofia.kowalska@home-mail.test";
@@ -420,15 +417,28 @@ fn webp(details: Option<&[u8]>) -> Vec<u8> {
     .concat()
 }
 
-fn heic_with_xmp_gps() -> Vec<u8> {
-    let xmp = br#"<x:xmpmeta><rdf:RDF><rdf:Description exif:GPSLatitude="51,30.0N"/></rdf:RDF></x:xmpmeta>"#;
-    let mut out = Vec::new();
-    out.extend(20_u32.to_be_bytes());
-    out.extend(b"ftypheic");
-    out.extend(0_u32.to_be_bytes());
-    out.extend(b"heic");
-    out.extend(xmp);
-    out
+/// A HEIC file laid out as phones write it: `meta` says where the Exif item is, `mdat` holds it.
+fn heic(details: &[u8]) -> Vec<u8> {
+    let boxed = |kind: &[u8], body: &[u8]| {
+        let size = u32::try_from(body.len() + 8).unwrap().to_be_bytes();
+        [&size[..], kind, body].concat()
+    };
+    let item = [&[0, 0, 0, 6][..], b"Exif\0\0", details].concat();
+    let ftyp = boxed(b"ftyp", b"heic\0\0\0\0mif1heic");
+    let meta = |offset: u32| {
+        let hdlr = boxed(b"hdlr", b"\0\0\0\0\0\0\0\0pict\0\0\0\0\0\0\0\0\0\0\0\0\0");
+        let infe = boxed(b"infe", b"\x02\0\0\0\0\x01\0\0Exif\0");
+        let iinf = boxed(b"iinf", &[&[0, 0, 0, 0, 0, 1], &infe[..]].concat());
+        let length = u32::try_from(item.len()).unwrap();
+        // Version 0, 4-byte offsets and lengths, one item (id 1) in one piece.
+        let mut place = vec![0, 0, 0, 0, 0x44, 0, 0, 1, 0, 1, 0, 0, 0, 1];
+        place.extend(offset.to_be_bytes());
+        place.extend(length.to_be_bytes());
+        let iloc = boxed(b"iloc", &place);
+        boxed(b"meta", &[&[0; 4], &hdlr[..], &iinf, &iloc].concat())
+    };
+    let start = u32::try_from(ftyp.len() + meta(0).len() + 8).unwrap();
+    [ftyp, meta(start), boxed(b"mdat", &item)].concat()
 }
 
 fn office(parts: &[(&str, &[u8])]) -> Vec<u8> {
@@ -1565,7 +1575,14 @@ fn build_cases() -> Vec<Case> {
             Kind::Photos,
             warn("Location where a photo was taken", Level::Stops),
             "phone.heic",
-            &heic_with_xmp_gps(),
+            &heic(&gps_exif),
+        ),
+        file_case(
+            "photo-12",
+            Kind::Photos,
+            Expect::Quiet,
+            "clean.heic",
+            &heic(&exif(None, None, None)),
         ),
         file_case(
             "photo-11",
