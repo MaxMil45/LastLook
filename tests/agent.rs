@@ -2447,3 +2447,104 @@ fn variables_that_could_add_options_or_text_keep_the_notice() {
         assert!(user.contains("not check"), "{command}: {user}");
     }
 }
+
+#[test]
+fn gh_after_shell_words_and_wrappers_is_checked() {
+    let s = Sandbox::own_repo("");
+    let publish = r#"gh pr comment 1 --body "/home/zofia/dev""#;
+    for before in [
+        "if",
+        "if !",
+        "while",
+        "until",
+        "sudo",
+        "sudo -E",
+        "sudo -u zofia",
+        "sudo -nu zofia",
+        "sudo -uzofia",
+        "sudo --user zofia --",
+        "sudo --user=zofia GH_DEBUG=1",
+        r#"sudo -u "$WHO""#,
+        "/usr/bin/sudo env GH_DEBUG=1",
+        "winpty",
+        "winpty.exe -Xallow-non-tty --",
+        "stdbuf -oL -eL",
+        "stdbuf -o L",
+        "stdbuf --output=L",
+        "stdbuf --output L",
+        "if sudo stdbuf -o0",
+    ] {
+        s.deny_reason("Bash", &format!("{before} {publish}"));
+        s.allowed_silent("Bash", &format!("{before} gh pr view 5"));
+    }
+    s.deny_reason("Bash", &format!("if true; then sudo {publish}; fi"));
+    s.deny_reason("Bash", &format!("until {publish}; do sleep 1; done"));
+    s.deny_reason(
+        "Bash",
+        "sudo bash -c 'gh pr comment 1 --body /home/zofia/dev'",
+    );
+    for before in ["sudo", "winpty", "stdbuf -oL"] {
+        s.deny_reason("PowerShell", &format!("{before} {publish}"));
+    }
+    s.allowed_silent("Bash", "sudo apt install gh");
+    s.allowed_silent("Bash", "sudo -u gh ls");
+}
+
+#[test]
+fn files_attached_to_a_release_are_checked() {
+    let s = Sandbox::own_repo("");
+    s.write("bad.md", "Built in /home/zofia/dev\n");
+    s.write("good.md", "All good\n");
+    s.write(
+        "credit.md",
+        "Co-Authored-By: Claude <noreply@anthropic.com>\n",
+    );
+    s.write("app.bin", [0, 1, 2, 3]);
+    s.write("zofia-notes.md", "All good\n");
+
+    for command in [
+        "gh release create v1 bad.md --notes ok",
+        "gh release create v1 --notes ok good.md bad.md",
+        "gh release create --notes ok --notes-start-tag v0 v1 bad.md",
+        "gh release new v1 -n ok -- bad.md",
+        "gh release upload v1 bad.md",
+        "gh release upload v1 --clobber ./bad.md",
+        "gh release upload -R zofia/work v1 bad.md",
+        "gh release upload v1 'bad.md#The notes'",
+        "gh release upload v1 'good.md#From /home/zofia/dev'",
+        r#"gh release upload "v$VERSION" bad.md"#,
+        "echo /home/zofia/dev > new.md && gh release upload v1 new.md",
+    ] {
+        let reason = s.deny_reason("Bash", command);
+        assert!(!reason.contains("/home/zofia"), "{command}: {reason}");
+    }
+    s.deny_reason("PowerShell", r"gh release upload v1 .\bad.md");
+
+    for command in [
+        "gh release create v1 good.md --notes ok",
+        "gh release create v1 good.md 'good.md#Notes' --generate-notes",
+        "gh release upload v1 good.md --clobber",
+        "gh release upload v1 credit.md",
+        "gh release edit v1 --notes ok",
+        "gh release download v1 bad.md",
+    ] {
+        s.allowed_silent("Bash", command);
+    }
+
+    for (command, expected) in [
+        ("gh release upload v1 app.bin", "app.bin is not plain text"),
+        (
+            "gh release upload v1 missing.md",
+            "missing.md could not be read",
+        ),
+        ("gh release upload v1 dist/*.md", "dist/*.md"),
+        (r#"gh release upload v1 "dist/$NAME""#, "release file"),
+        (r#"gh release create v1 "$FILE" --notes ok"#, "release file"),
+        ("gh release upload $TAG good.md", "variable"),
+        ("gh release upload v1 good.md $MORE", "release file"),
+        ("gh release upload v1 zofia-notes.md", "username"),
+    ] {
+        let (user, _) = s.allowed_notice("Bash", command);
+        assert!(user.contains(expected), "{command}: {user}");
+    }
+}

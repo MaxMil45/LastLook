@@ -134,6 +134,9 @@ comments, custom issue text fields, pending review submissions and review commen
 T3 Code's own tools are checked as well: the titles, descriptions, comments, reviews, labels and branch
 names in `pull_request_create`, `pull_request_update`, `pull_request_respond`, `pull_request_review`,
 `comment_on_issue` and `create_issue`. A field LastLook does not know gives a notice.
+Text files attached with `gh release create` or `gh release upload` are checked like files in a push. Other
+files, such as programs, zips and photos, give a notice. `gh` is also found after `if`, `while`, `until`,
+`sudo`, `winpty` and `stdbuf`.
 Credit rules apply to published messages and descriptions, never to file contents.
 Gists use your personal settings without exceptions from the current repository.
 

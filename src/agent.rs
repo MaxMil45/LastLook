@@ -1293,8 +1293,10 @@ enum GhAction {
     Merge,
     /// `pr close/reopen`, `issue close/reopen`
     CommentFlag,
-    /// `release create/new/edit`
+    /// `release edit`
     Release,
+    /// `release create/new/upload`, which also attach files
+    ReleaseFiles,
     /// `gist create/new`
     GistCreate,
     /// `gist edit`
@@ -1313,7 +1315,7 @@ impl GhAction {
             GhAction::BodyOnly => &['a', 'c', 'r', 'e', 'w'],
             GhAction::Merge => &['d', 'm', 'r', 's'],
             GhAction::CommentFlag => &['d'],
-            GhAction::Release => &['d', 'p'],
+            GhAction::Release | GhAction::ReleaseFiles => &['d', 'p'],
             GhAction::GistCreate => &['p', 'w'],
             GhAction::GistEdit => &[],
             GhAction::RepoDesc => &['c'],
@@ -2304,10 +2306,67 @@ fn update_cwd(shell: Shell, words: &[Word], cwd: &mut Option<PathBuf>) -> bool {
 
 /// Skips shell keywords, assignments, negation, and command wrappers (`timeout`, `env`, etc.)
 /// to find the index of the actual command word.
+/// Steps over `sudo`, `winpty` or `stdbuf` and its own options, to the command that it runs.
+fn skip_wrapper(words: &[Word], at: usize) -> Option<usize> {
+    let word = &words[at];
+    if word.is_dynamic() {
+        return None;
+    }
+    let base = word.text.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+    // The options whose value can be the next word.
+    let (shorts, longs): (&str, &[&str]) = match base.strip_suffix(".exe").unwrap_or(&base) {
+        "sudo" => (
+            "CDghpRrTtUu",
+            &[
+                "--chdir",
+                "--chroot",
+                "--close-from",
+                "--command-timeout",
+                "--group",
+                "--host",
+                "--other-user",
+                "--prompt",
+                "--role",
+                "--type",
+                "--user",
+            ],
+        ),
+        "stdbuf" => ("ioe", &["--input", "--output", "--error"]),
+        "winpty" => ("", &[]),
+        _ => return None,
+    };
+    let mut i = at + 1;
+    while let Some(option) = words.get(i) {
+        let text = option.text.as_str();
+        if option.is_dynamic_at_or_before(0) || !text.starts_with('-') {
+            break;
+        }
+        i += 1;
+        if text == "--" {
+            break;
+        }
+        let takes_next = if text.starts_with("--") {
+            longs.contains(&text)
+        } else {
+            // In `-nu root` the value follows. In `-uroot` it is already there.
+            !option.is_dynamic()
+                && text[1..].find(|c| shorts.contains(c)).map(|p| p + 2) == Some(text.len())
+        };
+        if takes_next {
+            i += 1;
+        }
+    }
+    Some(i)
+}
+
 fn skip_command_prefixes(shell: Shell, words: &[Word]) -> Option<usize> {
     let mut i = 0;
     while i < words.len() {
         let w = &words[i];
+        if let Some(next) = skip_wrapper(words, i) {
+            i = next;
+            continue;
+        }
         match shell {
             Shell::Bash => {
                 if !w.is_dynamic() && is_env_assignment(&w.text) {
@@ -2328,7 +2387,16 @@ fn skip_command_prefixes(shell: Shell, words: &[Word]) -> Option<usize> {
                 }
                 if matches!(
                     w.text.as_str(),
-                    "then" | "do" | "else" | "elif" | "!" | "coproc" | "nohup" | "builtin"
+                    "if" | "while"
+                        | "until"
+                        | "then"
+                        | "do"
+                        | "else"
+                        | "elif"
+                        | "!"
+                        | "coproc"
+                        | "nohup"
+                        | "builtin"
                 ) {
                     i += 1;
                     continue;
@@ -2727,7 +2795,8 @@ fn inspect_gh_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
             ("pr", "comment" | "review") | ("issue", "comment") => GhAction::BodyOnly,
             ("pr", "merge") => GhAction::Merge,
             ("pr" | "issue", "close" | "reopen") => GhAction::CommentFlag,
-            ("release", "create" | "new" | "edit") => GhAction::Release,
+            ("release", "create" | "new" | "upload") => GhAction::ReleaseFiles,
+            ("release", "edit") => GhAction::Release,
             ("gist", "create" | "new") => GhAction::GistCreate,
             ("gist", "edit") => GhAction::GistEdit,
             ("repo", "create" | "new" | "edit") => GhAction::RepoDesc,
@@ -2752,6 +2821,7 @@ fn inspect_gh_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
         | GhAction::Merge
         | GhAction::CommentFlag
         | GhAction::Release
+        | GhAction::ReleaseFiles
         | GhAction::RepoDesc => {
             extract_standard_flags(action, &remaining, cmd.stdin.as_ref(), state, &mut target);
         }
@@ -3076,9 +3146,12 @@ fn extract_standard_flags(
     target: &mut GhTarget,
 ) {
     let bools = action.bool_short_flags();
+    // The tag, then the files.
+    let mut release: Vec<&Word> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         if !args[i].is_dynamic() && args[i].text == "--" {
+            release.extend(&args[i + 1..]);
             break;
         }
         if let Some((_, val)) = take_flag_value(args, &mut i, &["--repo"], Some('R'), bools) {
@@ -3203,7 +3276,7 @@ fn extract_standard_flags(
                     continue;
                 }
             }
-            GhAction::Release => {
+            GhAction::Release | GhAction::ReleaseFiles => {
                 if let Some((flag, val)) =
                     take_flag_value(args, &mut i, &["--title"], Some('t'), bools)
                 {
@@ -3227,7 +3300,10 @@ fn extract_standard_flags(
                     args,
                     &mut i,
                     bools,
-                    &[(&["--target", "--discussion-category"], None)],
+                    &[(
+                        &["--target", "--discussion-category", "--notes-start-tag"],
+                        None,
+                    )],
                 ) {
                     continue;
                 }
@@ -3263,6 +3339,15 @@ fn extract_standard_flags(
             GhAction::GistCreate | GhAction::GistEdit | GhAction::Api => unreachable!(),
         }
 
+        let is_option = !args[i].is_dynamic_at_or_before(0) && args[i].text.starts_with('-');
+        if matches!(action, GhAction::ReleaseFiles) && !is_option {
+            release.push(&args[i]);
+            // The files are read below.
+            if release.len() > 1 {
+                i += 1;
+                continue;
+            }
+        }
         if args[i].is_dynamic() && !args[i].stays_one_argument() {
             target.unchecked.push(
                 "an argument uses a shell variable, splat or command substitution, which LastLook does not expand"
@@ -3270,6 +3355,47 @@ fn extract_standard_flags(
             );
         }
         i += 1;
+    }
+    if matches!(action, GhAction::ReleaseFiles) {
+        for file in release.into_iter().skip(1) {
+            check_release_file(file, state, target);
+        }
+    }
+}
+
+/// Reads one `path` or `path#label` that `gh release` attaches. The label is shown on the page.
+fn check_release_file(word: &Word, state: &WalkState, target: &mut GhTarget) {
+    if word.is_dynamic() {
+        target.unchecked.push(
+            "a release file argument uses shell expansion, which LastLook does not evaluate".into(),
+        );
+        return;
+    }
+    let (path, label) = match word.text.split_once('#') {
+        Some((path, label)) if !path.is_empty() => (path, label),
+        _ => (word.text.as_str(), ""),
+    };
+    if !label.is_empty() {
+        target
+            .texts
+            .push(TextItem::plain("release file label".into(), label.into()));
+    }
+    // gh also expands a quoted pattern itself.
+    let is_there =
+        || resolve_path(state.shell, path, state.cwd.as_deref()).is_some_and(|full| full.is_file());
+    if path.contains(['*', '?', '[']) && !is_there() {
+        target
+            .unchecked
+            .push(format!("release file pattern {path} was not expanded"));
+        return;
+    }
+    if let Some(name) = path.rsplit(['/', '\\']).next() {
+        target.file_paths.push(name.into());
+    }
+    let before = target.texts.len();
+    read_and_push_file("release file", path, state, false, target);
+    for text in &mut target.texts[before..] {
+        text.is_file = true;
     }
 }
 
