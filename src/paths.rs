@@ -4,7 +4,7 @@ use anyhow::Result;
 use regex::bytes::Regex;
 
 /// Names used so often in examples that a match proves little.
-const COMMON: &[&str] = &[
+pub const COMMON: &[&str] = &[
     "admin",
     "administrator",
     "dev",

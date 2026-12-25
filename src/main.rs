@@ -6,6 +6,7 @@ mod email;
 mod files;
 mod git;
 mod hooks;
+mod names;
 mod paths;
 mod pdfs;
 mod photos;

@@ -517,3 +517,33 @@ fn a_pdf_that_unpacks_to_something_enormous_is_refused() {
 fn a_pdf_that_shows_one_large_part_again_and_again_is_refused() {
     Desk::new().stops("a.pdf", &bomb(30 << 20, 9), "more than 200 MB");
 }
+
+#[test]
+fn a_personal_email_in_a_document_is_found() {
+    let desk = Desk::new();
+    desk.put("config.toml", b"emails = [\"zofia@example.com\"]");
+    let words = |text: &str| word(&format!("<w:r><w:t>{text}</w:t></w:r>"));
+    let text = desk.passes("a.docx", &words("Ask zofia@example.com"));
+    assert!(text.contains("Your personal email"), "{text}");
+    let text = desk.passes("a.docx", &words("Ask anna.zofia@example.com"));
+    assert!(text.contains("found nothing"), "{text}");
+    let page = saved(pdf(b"BT /F1 9 Tf (zofia@example.com) Tj ET", |_, _| {}));
+    let text = desk.passes("a.pdf", &page);
+    assert!(text.contains("Your personal email"), "{text}");
+    let text = desk.passes("a.txt", b"zofia@example.com");
+    assert!(text.contains("Your personal email"), "{text}");
+}
+
+#[test]
+fn the_name_of_a_file_is_checked_but_not_where_it_is_kept() {
+    let desk = Desk::new();
+    fs::create_dir_all(desk.0.path().join("zofia/photos")).unwrap();
+    let text = desk.passes("zofia/plan.txt", b"words");
+    assert!(text.contains("found nothing"), "{text}");
+    let text = desk.passes("zofia/plan-zofia.txt", b"words");
+    assert!(text.contains("username in a file name"), "{text}");
+    let (ok, text) = desk.run("file", &desk.0.path().join("zofia"));
+    assert!(ok, "{text}");
+    assert_eq!(text.matches("username in a folder name").count(), 1);
+    assert!(!text.contains("username in a file name"), "{text}");
+}

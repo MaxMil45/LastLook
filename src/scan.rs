@@ -3,8 +3,10 @@
 use crate::{
     config::{self, Credit, Level, Personal, Project},
     credit,
+    email::{self, Listed},
     files::{self, Weight},
     git::{Change, Commit, Range, Repo},
+    names::Names,
     paths::{Hit, Matcher},
     pdfs, photos, secrets,
 };
@@ -15,6 +17,7 @@ use std::{collections::HashSet, fs, path::PathBuf};
 pub enum Kind {
     Credit,
     Path,
+    Name,
     Email,
     Secret,
     Photo,
@@ -115,7 +118,9 @@ impl Scan<'_> {
                 .unchecked
                 .push("anything but secrets, and files that are not plain text".into());
         } else {
-            report.checked.extend(["AI credit", "file paths", "email"]);
+            report
+                .checked
+                .extend(["AI credit", "file paths", "file names", "email"]);
         }
         if !commits.is_empty() {
             let top = self.repo.top()?;
@@ -265,8 +270,11 @@ impl Scan<'_> {
 
     fn lines(&self, range: &Range, report: &mut Report) -> Result<()> {
         let paths = Matcher::new(&config::usernames(self.personal))?;
+        let emails = Listed::new(self.personal)?;
+        let mut named = Named::new(self.personal)?;
         let mut opaque = vec![];
         self.repo.changes(range, |change| match change {
+            Change::Named { commit, file } => named.add(commit, file, report),
             // Some PDFs have only plain characters, so Git shows them line by line. Read them whole.
             Change::Added {
                 commit, file, blob, ..
@@ -285,14 +293,9 @@ impl Scan<'_> {
                 text,
                 ..
             } => {
-                add_path(
-                    &paths,
-                    commit,
-                    &format!("{file} line {line}"),
-                    file,
-                    text,
-                    report,
-                );
+                let place = format!("{file} line {line}");
+                add_path(&paths, commit, &place, file, text, report);
+                add_email(&emails, commit, &place, file, text, report);
             }
             Change::Opaque { commit, file, blob } => {
                 opaque.push((commit.to_string(), file.to_string(), blob.to_string()));
@@ -311,9 +314,10 @@ impl Scan<'_> {
                 for (number, line) in (1..).zip(readable.lines()) {
                     let place = format!("{file} line {number}");
                     add_path(&paths, commit, &place, file, line.as_bytes(), report);
+                    add_email(&emails, commit, &place, file, line.as_bytes(), report);
                 }
             } else {
-                match add_hidden(&paths, commit, file, content, report) {
+                match add_hidden(&paths, &emails, commit, file, content, report) {
                     Look::Inside => inside += 1,
                     Look::Failed => {}
                     Look::Outside => binary += 1,
@@ -400,6 +404,68 @@ fn path(hit: Hit, commit: &str, place: &str, id: String) -> Finding {
     }
 }
 
+fn add_email(
+    emails: &Listed,
+    commit: &str,
+    place: &str,
+    file: &str,
+    text: &[u8],
+    report: &mut Report,
+) {
+    if emails.find_in_line(file, text) {
+        let id = id(&[b"email", file.as_bytes(), text.trim_ascii()]);
+        report.findings.push(email(emails, commit, place, id));
+    }
+}
+
+fn email(emails: &Listed, commit: &str, place: &str, id: String) -> Finding {
+    Finding {
+        kind: Kind::Email,
+        blocks: emails.weight == Weight::Stops,
+        commit: commit.into(),
+        place: place.into(),
+        what: email::FOUND.into(),
+        id,
+    }
+}
+
+/// Checks the names of files and folders, and mentions each only once.
+struct Named {
+    names: Names,
+    seen: HashSet<String>,
+}
+
+impl Named {
+    fn new(personal: &Personal) -> Result<Self> {
+        Ok(Self {
+            names: Names::new(&config::usernames(personal))?,
+            seen: HashSet::new(),
+        })
+    }
+
+    fn add(&mut self, commit: &str, file: &str, report: &mut Report) {
+        let Some(place) = self.names.find(file) else {
+            return;
+        };
+        if !self.seen.insert(place.into()) {
+            return;
+        }
+        report.findings.push(Finding {
+            kind: Kind::Name,
+            // Many usernames are also ordinary words, so a name on its own proves little.
+            blocks: false,
+            commit: commit.into(),
+            place: place.into(),
+            what: if place == file {
+                "Your username in a file name".into()
+            } else {
+                "Your username in a folder name".into()
+            },
+            id: id(&[b"name", place.as_bytes()]),
+        });
+    }
+}
+
 /// Reads text that Git treats as binary, such as the UTF-16 files that Windows PowerShell writes.
 pub fn decode(content: &[u8]) -> Option<String> {
     let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
@@ -430,13 +496,15 @@ enum Look {
 /// Looks inside photos and documents, and searches everything else for the username.
 fn add_hidden(
     paths: &Matcher,
+    emails: &Listed,
     commit: &str,
     file: &str,
     content: &[u8],
     report: &mut Report,
 ) -> Look {
-    let Some((found, problem)) = files::inspect(content, paths) else {
+    let Some((found, problem)) = files::inspect(content, paths, emails) else {
         add_binary(paths, commit, file, content, report);
+        add_email_in_binary(emails, commit, file, content, report);
         return Look::Outside;
     };
     if let Some(reason) = &problem {
@@ -454,11 +522,16 @@ fn add_hidden(
     };
     if kind == Kind::Photo {
         add_binary(paths, commit, file, content, report);
+        add_email_in_binary(emails, commit, file, content, report);
     }
     report
         .findings
         .extend(found.into_iter().map(|hidden| Finding {
-            kind,
+            kind: if hidden.what == email::FOUND {
+                Kind::Email
+            } else {
+                kind
+            },
             blocks: hidden.weight == Weight::Stops,
             commit: commit.into(),
             place: file.into(),
@@ -473,16 +546,27 @@ pub fn files(given: &[PathBuf], personal: &Personal) -> Result<(usize, Report)> 
     const MOST: u64 = 200 * 1024 * 1024;
     let paths = Matcher::new(&config::usernames(personal))?;
     let mut report = Report {
-        checked: vec!["file paths", "photos, PDFs and Office files"],
+        checked: vec![
+            "file paths",
+            "file names",
+            "email",
+            "photos, PDFs and Office files",
+        ],
         ..Report::default()
     };
     let mut left: Vec<_> = given
         .iter()
         .rev()
-        .map(|file| (file.clone(), true))
+        .map(|file| {
+            // Where a file is kept is not sent with it, only its own name.
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            (file.clone(), name.into_owned(), true)
+        })
         .collect();
     let (mut looked, mut others) = (0, 0);
-    while let Some((file, named)) = left.pop() {
+    let emails = Listed::new(personal)?;
+    let mut names = Named::new(personal)?;
+    while let Some((file, sent, named)) = left.pop() {
         let name = file.display().to_string();
         let size = match fs::metadata(&file) {
             Ok(about) if about.is_dir() => {
@@ -491,7 +575,11 @@ pub fn files(given: &[PathBuf], personal: &Personal) -> Result<(usize, Report)> 
                     Ok(list) => left.extend(
                         list.flatten()
                             .filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()))
-                            .map(|e| (e.path(), false)),
+                            .map(|e| {
+                                let own = e.file_name();
+                                let sent = format!("{sent}/{}", own.to_string_lossy());
+                                (e.path(), sent, false)
+                            }),
                     ),
                     Err(error) => report.unchecked.push(format!("{name} ({error})")),
                 }
@@ -503,6 +591,7 @@ pub fn files(given: &[PathBuf], personal: &Personal) -> Result<(usize, Report)> 
                 continue;
             }
         };
+        names.add("", &sent, &mut report);
         if size > MOST {
             report.unchecked.push(format!("{name} (over 200 MB)"));
             continue;
@@ -517,18 +606,14 @@ pub fn files(given: &[PathBuf], personal: &Personal) -> Result<(usize, Report)> 
         if let Some(text) = decode(&content) {
             looked += 1;
             for (number, line) in (1..).zip(text.lines()) {
-                add_path(
-                    &paths,
-                    "",
-                    &format!("{name} line {number}"),
-                    "",
-                    line.as_bytes(),
-                    &mut report,
-                );
+                let place = format!("{name} line {number}");
+                let line = line.as_bytes();
+                add_path(&paths, "", &place, "", line, &mut report);
+                add_email(&emails, "", &place, &name, line, &mut report);
             }
             continue;
         }
-        match add_hidden(&paths, "", &name, &content, &mut report) {
+        match add_hidden(&paths, &emails, "", &name, &content, &mut report) {
             Look::Inside => looked += 1,
             Look::Failed => {}
             Look::Outside if named => {
@@ -567,6 +652,20 @@ fn add_binary(paths: &Matcher, commit: &str, file: &str, content: &[u8], report:
         let id = id(&[b"path", file.as_bytes()]);
         let place = format!("inside {file}");
         report.findings.push(path(hit, commit, &place, id));
+    }
+}
+
+fn add_email_in_binary(
+    emails: &Listed,
+    commit: &str,
+    file: &str,
+    content: &[u8],
+    report: &mut Report,
+) {
+    if emails.find_in_binary(content) {
+        let id = id(&[b"email", file.as_bytes()]);
+        let place = format!("inside {file}");
+        report.findings.push(email(emails, commit, &place, id));
     }
 }
 
