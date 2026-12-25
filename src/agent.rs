@@ -1114,7 +1114,14 @@ fn format_deny(subject: &str, blocking: &[Finding], warnings: &[Finding]) -> Str
             summarize_findings(warnings)
         ));
     }
-    lines.push("Fix the text and try again.".into());
+    lines.push(
+        "If this should not be published, fix the text and try again. \
+         If this looks like a false alarm, stop and ask the user: tell them what LastLook reported and where, \
+         so they can review it and publish it themselves if it is fine. \
+         Do not try to work around LastLook (do not encode, split, or disguise the text, \
+         do not bypass this check, and do not add an exception yourself)."
+            .into(),
+    );
     lines.join("\n")
 }
 
@@ -1303,6 +1310,12 @@ enum GhAction {
     GistEdit,
     /// `repo create/new/edit`
     RepoDesc,
+    /// `label create/edit`
+    Label { is_edit: bool },
+    /// `project create/edit/item-create/item-edit`
+    Project,
+    /// `workflow run`
+    WorkflowRun,
     /// `api` (only when sending a body)
     Api,
 }
@@ -1319,6 +1332,9 @@ impl GhAction {
             GhAction::GistCreate => &['p', 'w'],
             GhAction::GistEdit => &[],
             GhAction::RepoDesc => &['c'],
+            GhAction::Label { is_edit: false } => &['f'],
+            GhAction::Label { is_edit: true } => &[],
+            GhAction::Project | GhAction::WorkflowRun => &[],
             GhAction::Api => &['i', 'S'],
         }
     }
@@ -1328,6 +1344,8 @@ struct WalkState {
     shell: Shell,
     cwd: Option<PathBuf>,
     written: HashMap<String, WrittenFile>,
+    /// Static values assigned to shell variables earlier in this command (`None` = unknown).
+    vars: HashMap<String, Option<String>>,
 }
 
 fn extract_gh_targets(shell: Shell, commands: &[Command], base_cwd: &Path) -> Vec<GhTarget> {
@@ -1335,10 +1353,111 @@ fn extract_gh_targets(shell: Shell, commands: &[Command], base_cwd: &Path) -> Ve
         shell,
         cwd: Some(clean_path(base_cwd)),
         written: HashMap::new(),
+        vars: HashMap::new(),
     };
     let mut targets = Vec::new();
     walk_commands(commands, &mut state, &mut targets, 0);
     targets
+}
+
+fn var_key(shell: Shell, name: &str) -> String {
+    if shell == Shell::PowerShell {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
+fn record_var_assignment(cmd: &Command, state: &mut WalkState) -> bool {
+    match state.shell {
+        Shell::Bash => {
+            let first = match cmd.words.first() {
+                Some(w) => w,
+                None => return false,
+            };
+            if first.is_dynamic() {
+                return false;
+            }
+            if first.text == "unset" {
+                for w in &cmd.words[1..] {
+                    if !w.is_dynamic() && !w.text.starts_with('-') {
+                        state.vars.remove(&var_key(state.shell, &w.text));
+                    }
+                }
+                return true;
+            }
+            let (start, standalone_keyword) = if matches!(
+                first.text.as_str(),
+                "export" | "local" | "readonly" | "typeset" | "declare"
+            ) {
+                let mut i = 1;
+                while i < cmd.words.len()
+                    && !cmd.words[i].is_dynamic()
+                    && cmd.words[i].text.starts_with('-')
+                {
+                    i += 1;
+                }
+                (i, true)
+            } else {
+                (0, false)
+            };
+            let words = &cmd.words[start..];
+            if words.is_empty() {
+                return standalone_keyword;
+            }
+            let all_assignments = words.iter().all(|w| {
+                w.text.find('=').is_some_and(|eq| {
+                    !w.is_dynamic_at_or_before(eq) && is_env_assignment(&w.text[..=eq])
+                })
+            });
+            if !standalone_keyword && !all_assignments {
+                return false;
+            }
+            for w in words {
+                if let Some(eq) = w.text.find('=')
+                    && !w.is_dynamic_at_or_before(eq)
+                    && is_env_assignment(&w.text[..=eq])
+                {
+                    let name = &w.text[..eq];
+                    let val = if w.is_dynamic() {
+                        None
+                    } else {
+                        Some(w.text[eq + 1..].to_string())
+                    };
+                    state.vars.insert(var_key(state.shell, name), val);
+                } else if standalone_keyword && !w.is_dynamic() {
+                    // e.g. `export GH` without `=`: do not clear a known value.
+                }
+            }
+            true
+        }
+        Shell::PowerShell => {
+            if cmd.words.len() < 3 {
+                return false;
+            }
+            let op = &cmd.words[1];
+            if op.is_dynamic() || !matches!(op.text.as_str(), "=" | "+=") {
+                return false;
+            }
+            let Some(name) = cmd.words[0].var_name.as_deref() else {
+                return false;
+            };
+            let val = if op.text == "=" && cmd.words.len() == 3 && !cmd.words[2].is_dynamic() {
+                Some(cmd.words[2].text.clone())
+            } else {
+                None
+            };
+            state.vars.insert(var_key(state.shell, name), val);
+            // If the RHS itself runs a command (e.g. `$out = gh ...`), still let the walker inspect it.
+            cmd.words.len() == 3 && !cmd.words[2].is_dynamic()
+        }
+    }
+}
+
+fn resolve_gh_var<'a>(state: &'a WalkState, word: &Word) -> Option<&'a str> {
+    let name = word.var_name.as_deref()?;
+    let val = state.vars.get(&var_key(state.shell, name))?.as_deref()?;
+    is_gh_program(val).then_some(val)
 }
 
 fn walk_commands(
@@ -1349,6 +1468,9 @@ fn walk_commands(
 ) {
     for cmd in commands {
         if cmd.words.is_empty() {
+            continue;
+        }
+        if record_var_assignment(cmd, state) {
             continue;
         }
         if update_cwd(state.shell, &cmd.words, &mut state.cwd) {
@@ -1363,14 +1485,15 @@ fn walk_commands(
             targets.push(target);
             continue;
         }
-        // Inspect shell wrappers like `bash -c 'gh ...'`, `pwsh -Command 'gh ...'`, `eval 'gh ...'`.
-        // Also look inside `xargs ... bash -c 'gh ...'`.
+        // Inspect shell wrappers like `bash -c 'gh ...'`, `pwsh -Command 'gh ...'`, `cmd /c ...`,
+        // `Invoke-Expression '...'`, `eval 'gh ...'`. Also look inside `xargs ... bash -c 'gh ...'`.
         let wrapper_words = match parse_xargs(state.shell, &cmd.words) {
             Some(xargs) => &cmd.words[xargs.cmd_start..],
             None => &cmd.words,
         };
         if eval_depth < 4
-            && let Some((inner_shell, script)) = extract_eval_script(state.shell, wrapper_words)
+            && let Some((inner_shell, script)) =
+                extract_eval_script(state.shell, wrapper_words, cmd.stdin.as_ref())
         {
             match script {
                 EvalScript::Static(code) => {
@@ -1378,6 +1501,14 @@ fn walk_commands(
                     let prev_shell = state.shell;
                     state.shell = inner_shell;
                     walk_commands(&sub_cmds, state, targets, eval_depth + 1);
+                    state.shell = prev_shell;
+                }
+                EvalScript::Words(words) => {
+                    let mut sub_cmd = cmd.clone();
+                    sub_cmd.words = words;
+                    let prev_shell = state.shell;
+                    state.shell = inner_shell;
+                    walk_commands(&[sub_cmd], state, targets, eval_depth + 1);
                     state.shell = prev_shell;
                 }
                 EvalScript::Dynamic(raw) => {
@@ -1402,10 +1533,43 @@ fn walk_commands(
 
 enum EvalScript {
     Static(String),
+    Words(Vec<Word>),
     Dynamic(String),
 }
 
-fn extract_eval_script(shell: Shell, words: &[Word]) -> Option<(Shell, EvalScript)> {
+fn has_cmd_expansion(text: &str) -> bool {
+    first_cmd_expansion(text).is_some()
+}
+
+fn first_cmd_expansion(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(end) = bytes[i + 1..].iter().position(|&b| b == b'%')
+        {
+            let inner = &bytes[i + 1..i + 1 + end];
+            if !inner.is_empty()
+                && (inner[0].is_ascii_alphabetic() || inner[0] == b'_')
+                && inner
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Some(i);
+            }
+            i += end + 2;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_eval_script(
+    shell: Shell,
+    words: &[Word],
+    stdin: Option<&Input>,
+) -> Option<(Shell, EvalScript)> {
     let idx = skip_command_prefixes(shell, words)?;
     let w = words.get(idx)?;
     if w.is_dynamic() {
@@ -1430,6 +1594,79 @@ fn extract_eval_script(shell: Shell, words: &[Word]) -> Option<(Shell, EvalScrip
                 EvalScript::Static(joined)
             },
         ));
+    }
+    if base.eq_ignore_ascii_case("Invoke-Expression") || base.eq_ignore_ascii_case("iex") {
+        let rest = &words[idx + 1..];
+        let expr = if let Some(first) = rest.first() {
+            if !first.is_dynamic() && first.text.eq_ignore_ascii_case("-Command") {
+                rest.get(1)
+            } else {
+                Some(first)
+            }
+        } else {
+            None
+        };
+        if let Some(code) = expr {
+            return Some((
+                Shell::PowerShell,
+                if code.is_dynamic() {
+                    EvalScript::Dynamic(code.text.clone())
+                } else {
+                    EvalScript::Static(code.text.clone())
+                },
+            ));
+        }
+        if let Some(Input::Text { text, dynamic, .. }) = stdin {
+            return Some((
+                Shell::PowerShell,
+                if *dynamic {
+                    EvalScript::Dynamic(text.clone())
+                } else {
+                    EvalScript::Static(text.clone())
+                },
+            ));
+        }
+        return None;
+    }
+    if base.eq_ignore_ascii_case("cmd") || base.eq_ignore_ascii_case("cmd.exe") {
+        let mut i = idx + 1;
+        while i < words.len() {
+            let arg = &words[i];
+            if arg.is_dynamic() {
+                return None;
+            }
+            let flag = arg
+                .text
+                .strip_prefix("//")
+                .or_else(|| arg.text.strip_prefix('/'))?;
+            if flag.eq_ignore_ascii_case("c") || flag.eq_ignore_ascii_case("k") {
+                let tail = &words[i + 1..];
+                if tail.is_empty() {
+                    return None;
+                }
+                if tail.len() == 1 {
+                    let code = &tail[0];
+                    // Use PowerShell parsing for Windows cmd strings so backslashes stay literal.
+                    return Some((
+                        Shell::PowerShell,
+                        if code.is_dynamic() || has_cmd_expansion(&code.text) {
+                            EvalScript::Dynamic(code.text.clone())
+                        } else {
+                            EvalScript::Static(code.text.clone())
+                        },
+                    ));
+                }
+                let mut inner_words = tail.to_vec();
+                for word in &mut inner_words {
+                    if let Some(at) = first_cmd_expansion(&word.text) {
+                        word.mark_dynamic_at(at);
+                    }
+                }
+                return Some((Shell::PowerShell, EvalScript::Words(inner_words)));
+            }
+            i += 1;
+        }
+        return None;
     }
     let inner_shell = if matches!(base, "sh" | "bash" | "zsh" | "dash")
         || base.eq_ignore_ascii_case("bash.exe")
@@ -1551,12 +1788,38 @@ fn record_written_file(cmd: &Command, state: &mut WalkState) {
             record_bash_output_flag_write(state, base, rest);
             return;
         }
+        if is_python_program(base) {
+            record_python_write(state, base, rest);
+            return;
+        }
     }
 
     // 3. PowerShell `Set-Content` / `sc`, `Add-Content` / `ac`, `Out-File`, `Tee-Object`,
     //    `Copy-Item` / `cp` / `cpi`, `Move-Item` / `mv` / `mi`, `Rename-Item` / `ren` / `rni`,
-    //    `New-Item` / `ni`, `Clear-Content` / `clc`
+    //    `New-Item` / `ni`, `Clear-Content` / `clc`, `curl`, `Invoke-WebRequest` / `iwr`, `python`
     if state.shell == Shell::PowerShell {
+        let base = prog.text.rsplit(['/', '\\']).next().unwrap_or(&prog.text);
+        let name = base
+            .strip_suffix(".exe")
+            .or_else(|| base.strip_suffix(".EXE"))
+            .unwrap_or(base);
+        if name.eq_ignore_ascii_case("curl") || name.eq_ignore_ascii_case("wget") {
+            record_bash_output_flag_write(state, &name.to_ascii_lowercase(), rest);
+            record_ps_outfile_write(state, name, rest);
+            return;
+        }
+        if name.eq_ignore_ascii_case("Invoke-WebRequest")
+            || name.eq_ignore_ascii_case("iwr")
+            || name.eq_ignore_ascii_case("Invoke-RestMethod")
+            || name.eq_ignore_ascii_case("irm")
+        {
+            record_ps_outfile_write(state, name, rest);
+            return;
+        }
+        if is_python_program(base) {
+            record_python_write(state, base, rest);
+            return;
+        }
         let name = prog.text.as_str();
         if name.eq_ignore_ascii_case("Copy-Item")
             || name.eq_ignore_ascii_case("cp")
@@ -1677,6 +1940,7 @@ fn record_bash_file_transfer(state: &mut WalkState, prog: &str, args: &[Word]) {
                     .map(|at| at.saturating_sub("--target-directory=".len())),
                 quoted: w.quoted,
                 splits: w.splits,
+                var_name: None,
             });
             i += 1;
             continue;
@@ -1830,20 +2094,20 @@ fn record_bash_output_flag_write(state: &mut WalkState, prog: &str, args: &[Word
                 targets.push(out);
             }
         } else if prog == "curl" {
-            if !w.is_dynamic() && matches!(w.text.as_str(), "-o" | "--output") {
-                if let Some(next) = args.get(i + 1)
-                    && !next.is_dynamic()
-                {
-                    targets.push(&next.text);
-                }
-                i += 2;
-                continue;
+            const CURL_BOOL_SHORTS: &[char] = &[
+                's', 'S', 'L', 'f', 'i', 'I', 'v', 'k', '4', '6', 'g', 'N', 'q', 'O', 'G', 'J',
+                'a', 'l', 'n', 'B', 'Z',
+            ];
+            if !w.is_dynamic() && w.text == "--" {
+                break;
             }
-            if let Some(out) = w.text.strip_prefix("--output=")
-                && !w.is_dynamic()
-                && !out.is_empty()
+            if let Some((_, Some(val))) =
+                take_flag_value(args, &mut i, &["--output"], Some('o'), CURL_BOOL_SHORTS)
             {
-                targets.push(out);
+                if !val.dynamic && !val.text.is_empty() {
+                    targets.push(val.text);
+                }
+                continue;
             }
         } else if prog == "wget" {
             if !w.is_dynamic() && matches!(w.text.as_str(), "-O" | "--output-document") {
@@ -1877,6 +2141,103 @@ fn record_bash_output_flag_write(state: &mut WalkState, prog: &str, args: &[Word
         if raw != "-"
             && let Some(full) = resolve_path(state.shell, raw, state.cwd.as_deref())
         {
+            state.written.insert(
+                path_key(&full),
+                WrittenFile::Unknown {
+                    reason: format!(
+                        "{raw} is written earlier in this command by {prog}, which LastLook cannot read"
+                    ),
+                },
+            );
+        }
+    }
+}
+
+fn is_python_program(base: &str) -> bool {
+    let lower = base.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if stem == "py" {
+        return true;
+    }
+    stem.strip_prefix("python").is_some_and(|rest| {
+        rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    })
+}
+
+fn record_ps_outfile_write(state: &mut WalkState, prog: &str, args: &[Word]) {
+    let mut i = 0;
+    while i < args.len() {
+        let w = &args[i];
+        if !w.is_dynamic() && w.text.eq_ignore_ascii_case("-OutFile") {
+            if let Some(next) = args.get(i + 1)
+                && !next.is_dynamic()
+                && !next.text.is_empty()
+                && let Some(full) = resolve_path(state.shell, &next.text, state.cwd.as_deref())
+            {
+                state.written.insert(
+                    path_key(&full),
+                    WrittenFile::Unknown {
+                        reason: format!(
+                            "{} is written earlier in this command by {prog}, which LastLook cannot read",
+                            next.text
+                        ),
+                    },
+                );
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn record_python_write(state: &mut WalkState, prog: &str, args: &[Word]) {
+    use std::sync::OnceLock;
+    static OPEN_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static PATH_WRITE_RE: OnceLock<regex::Regex> = OnceLock::new();
+
+    let mut i = 0;
+    let mut code = None;
+    while i < args.len() {
+        if !args[i].is_dynamic() && args[i].text == "-c" {
+            code = args.get(i + 1).map(|w| w.text.as_str());
+            break;
+        }
+        i += 1;
+    }
+    let Some(code) = code else {
+        return;
+    };
+    let open_re = OPEN_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"open\(\s*(?:'([^'\r\n]+)'|"([^"\r\n]+)")\s*,\s*(?:mode\s*=\s*)?(?:'([^'\r\n]+)'|"([^"\r\n]+)")"#,
+        )
+        .expect("valid open regex")
+    });
+    let path_write_re = PATH_WRITE_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"Path\(\s*(?:'([^'\r\n]+)'|"([^"\r\n]+)")\s*\)\.(?:write_text|write_bytes)\s*\("#,
+        )
+        .expect("valid pathlib write regex")
+    });
+
+    let mut written = Vec::new();
+    for cap in open_re.captures_iter(code) {
+        let path = cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str());
+        let mode = cap.get(3).or_else(|| cap.get(4)).map(|m| m.as_str());
+        if let (Some(path), Some(mode)) = (path, mode)
+            && mode.bytes().any(|b| matches!(b, b'w' | b'a' | b'x' | b'+'))
+        {
+            written.push(path);
+        }
+    }
+    for cap in path_write_re.captures_iter(code) {
+        if let Some(path) = cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str()) {
+            written.push(path);
+        }
+    }
+    for raw in written {
+        if let Some(full) = resolve_path(state.shell, raw, state.cwd.as_deref()) {
             state.written.insert(
                 path_key(&full),
                 WrittenFile::Unknown {
@@ -2581,7 +2942,7 @@ fn inspect_xargs_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
             }
         }
     }
-    let gh_idx = find_gh_index(state.shell, &effective_words)?;
+    let gh_idx = find_gh_index(state, &effective_words)?;
     if effective_words[gh_idx + 1..]
         .iter()
         .any(|w| !w.is_dynamic() && matches!(w.text.as_str(), "--help" | "-h"))
@@ -2676,17 +3037,23 @@ fn is_known_read_only_gh(args: &[Word]) -> bool {
             | ["release", "list" | "view"]
             | ["repo", "list" | "view"]
             | ["gist", "list" | "view"]
+            | ["label", "list" | "view"]
+            | ["project", "list" | "view" | "field-list" | "item-list"]
+            | ["workflow", "list" | "view"]
     )
 }
 
-fn find_gh_index(shell: Shell, words: &[Word]) -> Option<usize> {
-    let idx = skip_command_prefixes(shell, words)?;
+fn find_gh_index(state: &WalkState, words: &[Word]) -> Option<usize> {
+    let idx = skip_command_prefixes(state.shell, words)?;
     let w = words.get(idx)?;
-    (!w.is_dynamic() && is_gh_program(&w.text)).then_some(idx)
+    if !w.is_dynamic() && is_gh_program(&w.text) {
+        return Some(idx);
+    }
+    resolve_gh_var(state, w).map(|_| idx)
 }
 
 fn inspect_gh_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
-    let start = find_gh_index(state.shell, &cmd.words)?;
+    let start = find_gh_index(state, &cmd.words)?;
     let args = &cmd.words[start + 1..];
     if args.is_empty() {
         return None;
@@ -2778,7 +3145,7 @@ fn inspect_gh_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
         if second.is_dynamic() {
             if matches!(
                 first.text.as_str(),
-                "pr" | "issue" | "release" | "gist" | "repo"
+                "pr" | "issue" | "release" | "gist" | "repo" | "label" | "project" | "workflow"
             ) {
                 target.unchecked.push(format!(
                     "gh {} subcommand uses a shell variable, splat or command substitution, which LastLook does not expand",
@@ -2800,6 +3167,10 @@ fn inspect_gh_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
             ("gist", "create" | "new") => GhAction::GistCreate,
             ("gist", "edit") => GhAction::GistEdit,
             ("repo", "create" | "new" | "edit") => GhAction::RepoDesc,
+            ("label", "create") => GhAction::Label { is_edit: false },
+            ("label", "edit") => GhAction::Label { is_edit: true },
+            ("project", "create" | "edit" | "item-create" | "item-edit") => GhAction::Project,
+            ("workflow", "run") => GhAction::WorkflowRun,
             _ => return None,
         }
     };
@@ -2807,6 +3178,11 @@ fn inspect_gh_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
     match action {
         GhAction::Api => {
             if !extract_api(&remaining, cmd.stdin.as_ref(), state, &mut target) {
+                return None;
+            }
+        }
+        GhAction::WorkflowRun => {
+            if !extract_workflow_run(&remaining, cmd.stdin.as_ref(), state, &mut target) {
                 return None;
             }
         }
@@ -2822,7 +3198,9 @@ fn inspect_gh_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
         | GhAction::CommentFlag
         | GhAction::Release
         | GhAction::ReleaseFiles
-        | GhAction::RepoDesc => {
+        | GhAction::RepoDesc
+        | GhAction::Label { .. }
+        | GhAction::Project => {
             extract_standard_flags(action, &remaining, cmd.stdin.as_ref(), state, &mut target);
         }
     }
@@ -3146,8 +3524,9 @@ fn extract_standard_flags(
     target: &mut GhTarget,
 ) {
     let bools = action.bool_short_flags();
-    // The tag, then the files.
+    // The tag, then the files (or label name for `gh label`).
     let mut release: Vec<&Word> = Vec::new();
+    let mut label_name_seen = false;
     let mut i = 0;
     while i < args.len() {
         if !args[i].is_dynamic() && args[i].text == "--" {
@@ -3336,10 +3715,96 @@ fn extract_standard_flags(
                     continue;
                 }
             }
-            GhAction::GistCreate | GhAction::GistEdit | GhAction::Api => unreachable!(),
+            GhAction::Label { is_edit } => {
+                if let Some((flag, val)) =
+                    take_flag_value(args, &mut i, &["--description"], Some('d'), bools)
+                {
+                    push_inline_value(&flag, val, target);
+                    continue;
+                }
+                if is_edit
+                    && let Some((flag, val)) =
+                        take_flag_value(args, &mut i, &["--name"], Some('n'), bools)
+                {
+                    push_inline_value(&flag, val, target);
+                    continue;
+                }
+                if skip_non_text_flag(
+                    state.shell,
+                    args,
+                    &mut i,
+                    bools,
+                    &[(&["--color"], Some('c'))],
+                ) {
+                    continue;
+                }
+            }
+            GhAction::Project => {
+                if let Some((flag, val)) = take_flag_value(
+                    args,
+                    &mut i,
+                    &["--title", "--readme", "--body", "--text", "--value"],
+                    None,
+                    bools,
+                ) {
+                    push_inline_value(&flag, val, target);
+                    continue;
+                }
+                if let Some((flag, val)) =
+                    take_flag_value(args, &mut i, &["--description"], Some('d'), bools)
+                {
+                    push_inline_value(&flag, val, target);
+                    continue;
+                }
+                if skip_non_text_flag(
+                    state.shell,
+                    args,
+                    &mut i,
+                    bools,
+                    &[
+                        (
+                            &[
+                                "--owner",
+                                "--visibility",
+                                "--field",
+                                "--field-id",
+                                "--id",
+                                "--project-id",
+                                "--single-select-option-id",
+                                "--iteration-id",
+                                "--date",
+                                "--number",
+                                "--url",
+                                "--format",
+                            ],
+                            None,
+                        ),
+                        (&["--jq"], Some('q')),
+                        (&["--template"], Some('t')),
+                    ],
+                ) {
+                    continue;
+                }
+            }
+            GhAction::GistCreate | GhAction::GistEdit | GhAction::WorkflowRun | GhAction::Api => {
+                unreachable!()
+            }
         }
 
         let is_option = !args[i].is_dynamic_at_or_before(0) && args[i].text.starts_with('-');
+        if matches!(action, GhAction::Label { .. }) && !is_option && !label_name_seen {
+            label_name_seen = true;
+            push_inline_value(
+                "label name",
+                Some(FlagValue {
+                    text: &args[i].text,
+                    dynamic: args[i].is_dynamic(),
+                }),
+                target,
+            );
+            i += 1;
+            continue;
+        }
         if matches!(action, GhAction::ReleaseFiles) && !is_option {
             release.push(&args[i]);
             // The files are read below.
@@ -3632,6 +4097,17 @@ fn extract_api(
         push_file_value(&flag, val, stdin, state, true, target);
     }
 
+    push_key_value_fields(fields, stdin, state, target);
+
+    true
+}
+
+fn push_key_value_fields(
+    fields: Vec<(String, bool, Option<FlagValue<'_>>)>,
+    stdin: Option<&Input>,
+    state: &WalkState,
+    target: &mut GhTarget,
+) {
     for (flag, is_typed, val) in fields {
         let Some(val) = val else {
             target
@@ -3666,7 +4142,72 @@ fn extract_api(
             ));
         }
     }
+}
 
+/// Returns true only when `gh workflow run` passes inputs (via `-f`, `-F`, `--json`, or dynamic args).
+fn extract_workflow_run(
+    args: &[Word],
+    stdin: Option<&Input>,
+    state: &WalkState,
+    target: &mut GhTarget,
+) -> bool {
+    let bools = GhAction::WorkflowRun.bool_short_flags();
+    let mut has_json = false;
+    let mut has_dynamic_arg = false;
+    let mut fields: Vec<(String, bool, Option<FlagValue<'_>>)> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if !args[i].is_dynamic() && args[i].text == "--" {
+            break;
+        }
+        if let Some((_, val)) = take_flag_value(args, &mut i, &["--repo"], Some('R'), bools) {
+            if let Some(v) = val
+                && !v.dynamic
+                && !v.text.is_empty()
+            {
+                target.repo = Some(v.text.to_string());
+            }
+            continue;
+        }
+        if let Some((flag, val)) = take_flag_value(args, &mut i, &["--raw-field"], Some('f'), bools)
+        {
+            fields.push((flag, false, val));
+            continue;
+        }
+        if let Some((flag, val)) = take_flag_value(args, &mut i, &["--field"], Some('F'), bools) {
+            fields.push((flag, true, val));
+            continue;
+        }
+        if !args[i].is_dynamic() && (args[i].text == "--json" || args[i].text == "--json=true") {
+            has_json = true;
+            i += 1;
+            continue;
+        }
+        let from = i;
+        if skip_non_text_flag(state.shell, args, &mut i, bools, &[(&["--ref"], Some('r'))]) {
+            has_dynamic_arg |= args[from..i].iter().any(|w| w.splits);
+            continue;
+        }
+        if args[i].is_dynamic() && !args[i].stays_one_argument() {
+            has_dynamic_arg = true;
+        }
+        i += 1;
+    }
+
+    if !has_json && fields.is_empty() {
+        if has_dynamic_arg {
+            target.unchecked.push(
+                "gh workflow run arguments use a shell variable or command substitution, which LastLook does not expand"
+                    .into(),
+            );
+            return true;
+        }
+        return false;
+    }
+    if has_json {
+        push_stdin("workflow inputs", stdin, state, true, target);
+    }
+    push_key_value_fields(fields, stdin, state, target);
     true
 }
 

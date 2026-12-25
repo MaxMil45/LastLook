@@ -2551,3 +2551,334 @@ fn files_attached_to_a_release_are_checked() {
         assert!(user.contains(expected), "{command}: {user}");
     }
 }
+
+#[test]
+fn gh_in_shell_variable_is_checked() {
+    let s = Sandbox::own_repo("");
+    for (tool, command) in [
+        (
+            "Bash",
+            r#"GH=gh; $GH pr create --title ok --body "/home/zofia/dev""#,
+        ),
+        (
+            "Bash",
+            r#"gh_bin=/usr/bin/gh; "$gh_bin" pr comment 1 --body "/home/zofia/dev""#,
+        ),
+        (
+            "Bash",
+            r#"GH=gh; ${GH} issue create --title ok --body "/home/zofia/dev""#,
+        ),
+        (
+            "Bash",
+            r#"export GH=gh; $GH pr create --title ok --body "/home/zofia/dev""#,
+        ),
+        (
+            "PowerShell",
+            r#"$gh = "gh"; & $gh pr create --title ok --body "/home/zofia/dev""#,
+        ),
+        (
+            "PowerShell",
+            r#"$gh = 'gh.exe'; $gh issue comment 1 --body "/home/zofia/dev""#,
+        ),
+    ] {
+        let reason = s.deny_reason(tool, command);
+        assert!(!reason.contains("/home/zofia"), "{command}: {reason}");
+    }
+
+    for (tool, command) in [
+        (
+            "Bash",
+            r#"CMD=echo; $CMD pr create --title ok --body "/home/zofia/dev""#,
+        ),
+        ("Bash", r#"GH=gh; $GH pr view 1"#),
+        (
+            "Bash",
+            r#"GH=gh; GH=echo; $GH pr comment 1 --body "/home/zofia/dev""#,
+        ),
+        (
+            "PowerShell",
+            r#"$cmd = "Write-Output"; & $cmd pr comment 1 --body "/home/zofia/dev""#,
+        ),
+        ("PowerShell", r#"$gh = "gh"; & $gh pr view 1"#),
+    ] {
+        s.allowed_silent(tool, command);
+    }
+}
+
+#[test]
+fn cmd_c_and_invoke_expression_wrappers_are_checked() {
+    let s = Sandbox::own_repo("");
+    for (tool, command) in [
+        (
+            "Bash",
+            r#"cmd /c "gh pr comment 1 --body \"/home/zofia/dev\"""#,
+        ),
+        (
+            "Bash",
+            r#"cmd.exe //c 'gh pr comment 1 --body "/home/zofia/dev"'"#,
+        ),
+        ("Bash", r#"cmd /c gh pr comment 1 --body "/home/zofia/dev""#),
+        (
+            "PowerShell",
+            r#"cmd /c 'gh pr comment 1 --body "/home/zofia/dev"'"#,
+        ),
+        (
+            "PowerShell",
+            r#"cmd.exe /S /C 'gh pr comment 1 --body "/home/zofia/dev"'"#,
+        ),
+        (
+            "PowerShell",
+            r#"cmd /k 'gh pr comment 1 --body "/home/zofia/dev"'"#,
+        ),
+        (
+            "PowerShell",
+            r#"Invoke-Expression 'gh pr comment 1 --body "/home/zofia/dev"'"#,
+        ),
+        (
+            "PowerShell",
+            r#"iex 'gh pr comment 1 --body "/home/zofia/dev"'"#,
+        ),
+        (
+            "PowerShell",
+            r#"Invoke-Expression -Command 'gh pr comment 1 --body "/home/zofia/dev"'"#,
+        ),
+        (
+            "PowerShell",
+            r#"'gh pr comment 1 --body "/home/zofia/dev"' | Invoke-Expression"#,
+        ),
+        (
+            "PowerShell",
+            r#"'gh pr comment 1 --body "/home/zofia/dev"' | iex"#,
+        ),
+    ] {
+        let reason = s.deny_reason(tool, command);
+        assert!(!reason.contains("/home/zofia"), "{command}: {reason}");
+    }
+    if cfg!(windows) {
+        s.deny_reason(
+            "PowerShell",
+            r#"cmd /c 'gh pr comment 1 --body "C:\Users\zofia\dev"'"#,
+        );
+        s.deny_reason(
+            "PowerShell",
+            r#"iex 'gh pr comment 1 --body "C:\Users\zofia\dev"'"#,
+        );
+    }
+
+    for (tool, command) in [
+        ("PowerShell", r#"cmd /c "gh pr comment 1 --body %BODY%""#),
+        ("PowerShell", r#"iex "gh pr comment 1 --body $TEXT""#),
+    ] {
+        let (user, _) = s.allowed_notice(tool, command);
+        assert!(user.contains("not check"), "{command}: {user}");
+    }
+
+    for (tool, command) in [
+        ("Bash", r#"cmd /c "echo hello""#),
+        ("Bash", r#"cmd /c "gh pr view 1""#),
+        ("PowerShell", r#"cmd /c "echo hello""#),
+        ("PowerShell", r#"Invoke-Expression 'Write-Output hi'"#),
+        ("PowerShell", r#"iex 'gh pr view 1'"#),
+    ] {
+        s.allowed_silent(tool, command);
+    }
+}
+
+#[test]
+fn body_files_rewritten_by_curl_or_python_are_not_trusted_from_disk() {
+    let s = Sandbox::own_repo("");
+    s.write("body.md", "All good\n");
+    for (tool, command) in [
+        (
+            "Bash",
+            "curl -fsSLo body.md https://example.com/b && gh pr create --title ok --body-file body.md",
+        ),
+        (
+            "Bash",
+            "curl -obody.md https://example.com/b && gh pr create --title ok --body-file body.md",
+        ),
+        (
+            "PowerShell",
+            "curl.exe -o body.md https://example.com/b; gh pr create --title ok --body-file body.md",
+        ),
+        (
+            "PowerShell",
+            "Invoke-WebRequest -Uri https://example.com/b -OutFile body.md; gh pr create --title ok --body-file body.md",
+        ),
+        (
+            "PowerShell",
+            "iwr https://example.com/b -OutFile body.md; gh pr create --title ok --body-file body.md",
+        ),
+        (
+            "Bash",
+            r#"python3 -c "open('body.md', 'w').write('/home/zofia/dev')" && gh pr create --title ok --body-file body.md"#,
+        ),
+        (
+            "Bash",
+            r#"python -c "from pathlib import Path; Path('body.md').write_text('x')" && gh pr create --title ok --body-file body.md"#,
+        ),
+        (
+            "PowerShell",
+            r#"python -c "open('body.md', 'w').write('x')"; gh pr create --title ok --body-file body.md"#,
+        ),
+    ] {
+        let (user, _) = s.allowed_notice(tool, command);
+        assert!(user.contains("body.md"), "{command}: {user}");
+    }
+
+    for (tool, command) in [
+        (
+            "Bash",
+            "curl -o other.md https://example.com/b && gh pr create --title ok --body-file body.md",
+        ),
+        (
+            "Bash",
+            r#"python3 -c "print('hi')" && gh pr create --title ok --body-file body.md"#,
+        ),
+        (
+            "Bash",
+            r#"python3 -c "open('body.md', 'r').read()" && gh pr create --title ok --body-file body.md"#,
+        ),
+    ] {
+        s.allowed_silent(tool, command);
+    }
+}
+
+#[test]
+fn gh_label_project_and_workflow_run_are_checked() {
+    let s = Sandbox::own_repo("");
+    s.write("wf.md", "See /home/zofia/dev\n");
+    s.write("ok.md", "All good\n");
+
+    for command in [
+        r#"gh label create bug --description "/home/zofia/dev""#,
+        r#"gh label edit bug -d "/home/zofia/dev""#,
+        r#"gh label edit bug --name "/home/zofia/dev""#,
+        r#"gh project create --owner zofia --title "/home/zofia/dev""#,
+        r#"gh project edit 1 --owner zofia --description "/home/zofia/dev""#,
+        r#"gh project edit 1 --owner zofia --readme "/home/zofia/dev""#,
+        r#"gh project item-create 1 --owner zofia --title ok --body "/home/zofia/dev""#,
+        r#"gh project item-edit 1 --owner zofia --text "/home/zofia/dev""#,
+        r#"gh project item-edit 1 --owner zofia --value "/home/zofia/dev""#,
+        r#"gh workflow run deploy.yml -f note="/home/zofia/dev""#,
+        r#"gh workflow run deploy.yml -F note=@wf.md"#,
+        r#"echo '{"note":"/home/zofia/dev"}' | gh workflow run deploy.yml --json"#,
+    ] {
+        let reason = s.deny_reason("Bash", command);
+        assert!(!reason.contains("/home/zofia"), "{command}: {reason}");
+    }
+
+    for command in [
+        "gh label list",
+        r#"gh label create bug --color ff0000 --description "A bug""#,
+        "gh project list",
+        "gh project edit 1 --owner zofia --visibility PUBLIC",
+        "gh workflow run ci.yml",
+        "gh workflow run ci.yml --ref main",
+        "gh workflow run deploy.yml -F note=@ok.md",
+    ] {
+        s.allowed_silent("Bash", command);
+    }
+}
+
+#[test]
+fn deny_message_tells_agent_to_ask_user_and_never_repeat_secret_or_suggest_bypass() {
+    let s = Sandbox::own_repo("");
+    let reason = s.deny_reason(
+        "Bash",
+        r#"gh pr comment 1 --body "Details in /home/zofia/private""#,
+    );
+    assert!(reason.contains("Your username in a path"), "{reason}");
+    assert!(reason.contains("--body"), "{reason}");
+    assert!(reason.contains("stop and ask the user"), "{reason}");
+    assert!(reason.contains("work around"), "{reason}");
+    assert!(
+        !reason.contains("/home/zofia"),
+        "must not repeat matched value: {reason}"
+    );
+    assert!(
+        !reason.contains("lastlook allow"),
+        "must not tell the agent to allow itself through: {reason}"
+    );
+}
+
+#[test]
+fn unusual_and_harmless_cases_behave_safely() {
+    let s = Sandbox::own_repo("");
+    // Empty inputs
+    for (tool, command) in [
+        ("Bash", ""),
+        ("Bash", r#"gh pr comment 1 --body """#),
+        ("Bash", r#"python3 -c """#),
+        ("Bash", r#"cmd /c """#),
+        ("PowerShell", r#"iex """#),
+    ] {
+        s.allowed_silent(tool, command);
+    }
+
+    // Missing files produce honest unchecked notices, never crashes or false denies
+    for (tool, command, expected) in [
+        (
+            "Bash",
+            "gh pr create --title ok --body-file missing-body.md",
+            "missing-body.md",
+        ),
+        (
+            "Bash",
+            "gh workflow run deploy.yml -F note=@missing-wf.md",
+            "missing-wf.md",
+        ),
+    ] {
+        let (user, _) = s.allowed_notice(tool, command);
+        assert!(user.contains(expected), "{command}: {user}");
+    }
+
+    // Very long text (100 KB) — harmless passes, bad path is denied without echoing it
+    let long_ok = "a".repeat(100_000);
+    s.allowed_silent("Bash", &format!(r#"gh pr comment 1 --body "{long_ok}""#));
+    let long_bad = format!("{long_ok} /home/zofia/dev");
+    let reason = s.deny_reason("Bash", &format!(r#"gh pr comment 1 --body "{long_bad}""#));
+    assert!(!reason.contains("/home/zofia"), "{reason}");
+
+    // Quotes inside quotes
+    s.deny_reason(
+        "PowerShell",
+        r#"iex "gh pr comment 1 --body '/home/zofia/dev'""#,
+    );
+    s.write("body.md", "All good\n");
+    let (user, _) = s.allowed_notice(
+        "Bash",
+        r#"python3 -c "open(\"body.md\", \"w\").write(\"x\")" && gh pr create --title ok --body-file body.md"#,
+    );
+    assert!(user.contains("body.md"), "{user}");
+
+    // Interrupted / truncated JSON and unclosed quotes must exit 0 with no stderr
+    let (code, stdout, stderr) =
+        s.hook_raw(r#"{"tool_name":"Bash","tool_input":{"command":"gh pr comment"#);
+    assert_eq!(code, 0);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+    for (tool, command) in [
+        ("PowerShell", r#"iex 'gh pr comment 1 --body x"#),
+        ("Bash", r#"python3 -c "open('body.md', 'w')"#),
+        ("Bash", r#"GH=gh; $GH pr comment 1 --body "unclosed"#),
+    ] {
+        let (code, _, stderr) = s.hook(tool, command);
+        assert_eq!(code, 0, "{command}");
+        assert!(stderr.is_empty(), "{command}: {stderr}");
+    }
+
+    // Ordinary harmless commands remain silently allowed
+    for (tool, command) in [
+        ("Bash", "cargo test -j 4"),
+        ("Bash", "git status -sb"),
+        ("Bash", "gh pr view 1"),
+        ("Bash", "echo hello world"),
+        ("Bash", "curl -o out.txt https://example.com"),
+        ("Bash", r#"python3 -c "print(1 + 2)""#),
+        ("PowerShell", "cmd /c dir"),
+        ("PowerShell", r#"Invoke-Expression "Get-Date""#),
+    ] {
+        s.allowed_silent(tool, command);
+    }
+}
