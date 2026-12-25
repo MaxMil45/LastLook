@@ -678,8 +678,9 @@ fn add_email_in_binary(
 /// Checks loose text, such as a pull request description or a message about to be committed.
 pub fn text(text: &str, policy: &Policy, personal: &Personal) -> Result<Report> {
     let paths = Matcher::new(&config::usernames(personal))?;
+    let emails = Listed::new(personal)?;
     let mut report = Report {
-        checked: vec!["AI credit", "file paths"],
+        checked: vec!["AI credit", "file paths", "email"],
         ..Report::default()
     };
     for (number, line) in (1..).zip(text.lines()) {
@@ -695,6 +696,7 @@ pub fn text(text: &str, policy: &Policy, personal: &Personal) -> Result<Report> 
             });
         }
         add_path(&paths, "", &place, "", line.as_bytes(), &mut report);
+        add_email(&emails, "", &place, "", line.as_bytes(), &mut report);
     }
     Ok(report)
 }

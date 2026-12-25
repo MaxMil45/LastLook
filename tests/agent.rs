@@ -1,0 +1,622 @@
+//! Tests for the AI agent PreToolUse hook and Claude Code setup.
+
+use serde_json::Value;
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Instant,
+};
+use tempfile::TempDir;
+
+const CREDIT: &str = "Co-authored-by: Claude <noreply@anthropic.com>";
+
+struct Sandbox {
+    root: TempDir,
+    repo: PathBuf,
+    claude_dir: PathBuf,
+}
+
+impl Sandbox {
+    fn new(settings: &str, remote_url: &str) -> Self {
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let lastlook_home = root.path().join("lastlook");
+        let claude_dir = root.path().join("claude");
+        let repo = root.path().join("work");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&lastlook_home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(lastlook_home.join("config.toml"), settings).unwrap();
+        fs::write(
+            root.path().join("gitconfig"),
+            "[user]\nname = Zofia\nemail = 1+zofia@users.noreply.github.com\n[init]\ndefaultBranch = main\n",
+        )
+        .unwrap();
+        let box_ = Self {
+            root,
+            repo,
+            claude_dir,
+        };
+        box_.git(&["init", "-q"]);
+        box_.git(&["remote", "add", "origin", remote_url]);
+        box_
+    }
+
+    fn own_repo(settings: &str) -> Self {
+        Self::new(
+            &format!("accounts = [\"zofia\"]\n{settings}"),
+            "https://github.com/zofia/work",
+        )
+    }
+
+    fn command(&self, program: &str, dir: &Path) -> Command {
+        let mut command = Command::new(program);
+        command
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", self.root.path().join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("LASTLOOK_HOME", self.root.path().join("lastlook"))
+            .env("CLAUDE_CONFIG_DIR", &self.claude_dir)
+            .env("HOME", self.root.path().join("home"))
+            .env("USERPROFILE", self.root.path().join("home"))
+            .env("USERNAME", "zofia")
+            .env("USER", "zofia")
+            .env("LOGNAME", "zofia");
+        command
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = self.command("git", &self.repo).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn lastlook(&self, args: &[&str]) -> (bool, String, String) {
+        let out = self
+            .command(env!("CARGO_BIN_EXE_lastlook"), &self.repo)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn hook_raw(&self, input: &str) -> (i32, String, String) {
+        let mut child = self
+            .command(env!("CARGO_BIN_EXE_lastlook"), &self.repo)
+            .args(["hook", "agent"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn hook(&self, tool_name: &str, command: &str) -> (i32, String, String) {
+        let payload = serde_json::json!({
+            "session_id": "test-session",
+            "cwd": self.repo,
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool_name,
+            "tool_input": {
+                "command": command,
+            }
+        });
+        self.hook_raw(&payload.to_string())
+    }
+
+    fn deny_reason(&self, tool_name: &str, command: &str) -> String {
+        let (code, stdout, stderr) = self.hook(tool_name, command);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        let json: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("expected JSON deny for {command:?}, got {stdout:?}: {e}"));
+        let specific = &json["hookSpecificOutput"];
+        assert_eq!(specific["hookEventName"], "PreToolUse", "{json}");
+        assert_eq!(specific["permissionDecision"], "deny", "{json}");
+        specific["permissionDecisionReason"]
+            .as_str()
+            .expect("permissionDecisionReason")
+            .to_string()
+    }
+
+    fn allowed_notice(&self, tool_name: &str, command: &str) -> (String, String) {
+        let (code, stdout, stderr) = self.hook(tool_name, command);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        let json: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+            panic!("expected JSON notice for {command:?}, got {stdout:?}: {e}")
+        });
+        let specific = &json["hookSpecificOutput"];
+        assert_eq!(specific["hookEventName"], "PreToolUse", "{json}");
+        assert!(
+            specific.get("permissionDecision").is_none(),
+            "warnings and unchecked notices must not set permissionDecision: {json}"
+        );
+        let user = json["systemMessage"]
+            .as_str()
+            .expect("systemMessage")
+            .to_string();
+        let agent = specific["additionalContext"]
+            .as_str()
+            .expect("additionalContext")
+            .to_string();
+        (user, agent)
+    }
+
+    fn allowed_silent(&self, tool_name: &str, command: &str) {
+        let (code, stdout, stderr) = self.hook(tool_name, command);
+        assert_eq!(code, 0, "{command:?} stderr: {stderr}");
+        assert!(
+            stdout.is_empty(),
+            "expected silent pass for {command:?}, got stdout: {stdout:?}"
+        );
+        assert!(
+            stderr.is_empty(),
+            "expected silent pass for {command:?}, got stderr: {stderr:?}"
+        );
+    }
+
+    fn write(&self, rel: &str, bytes: impl AsRef<[u8]>) {
+        let path = self.repo.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, bytes).unwrap();
+    }
+}
+
+#[test]
+fn every_publishing_gh_form_is_checked() {
+    let s = Sandbox::own_repo("");
+    s.write("body.md", "See /home/zofia/project\n");
+    s.write("notes.md", format!("Release notes\n\n{CREDIT}\n"));
+    s.write("snippet.txt", "path = C:\\Users\\zofia\\dev\n");
+    s.write(
+        "payload.json",
+        format!("{{\"title\":\"ok\",\"body\":\"Hello\\n\\n{CREDIT}\"}}"),
+    );
+
+    let blocked = [
+        // pr create, edit, comment, review, merge
+        r#"gh pr create --title "Fix C:\Users\zofia\dev" --body "clean""#,
+        r#"gh pr create -t "clean" -b "See /home/zofia/app""#,
+        r#"gh pr create -t "clean" -F body.md"#,
+        r#"gh pr edit 12 --title "Fix /Users/zofia/app""#,
+        r#"gh pr edit 12 --body-file body.md"#,
+        r#"gh pr comment 12 --body "Co-authored-by: Claude <noreply@anthropic.com>""#,
+        r#"gh pr comment 12 -F body.md"#,
+        r#"gh pr review 12 --comment --body "See C:\Users\zofia\repo""#,
+        r#"gh pr review 12 --approve -F body.md"#,
+        r#"gh pr merge 12 --squash --subject "Merge /home/zofia/app""#,
+        r#"gh pr merge 12 --squash -t "clean" -b "Co-authored-by: Claude <noreply@anthropic.com>""#,
+        r#"gh pr merge 12 --squash --body-file body.md"#,
+        // issue create, edit, comment
+        r#"gh issue create --title "Crash in /home/zofia/app" --body "ok""#,
+        r#"gh issue create -t "Bug" -b "See C:\Users\zofia\dev""#,
+        r#"gh issue edit 5 --body-file body.md"#,
+        r#"gh issue comment 5 -b "Generated with [Claude Code](https://claude.com/claude-code)""#,
+        // release create, edit
+        r#"gh release create v1.0 --title "v1.0 /home/zofia/x" --notes "ok""#,
+        r#"gh release create v1.0 -n "See C:\Users\zofia\dev""#,
+        r#"gh release create v1.0 --notes-file notes.md"#,
+        r#"gh release edit v1.0 -F notes.md"#,
+        // gist create
+        r#"gh gist create --desc "From C:\Users\zofia\dev" -"#,
+        r#"gh gist create snippet.txt"#,
+        // gh api with a body
+        r#"gh api repos/zofia/work/issues -f title="ok" -f body="See /home/zofia/dev""#,
+        r#"gh api repos/zofia/work/issues -F body=@body.md"#,
+        r#"gh api repos/zofia/work/issues --input payload.json"#,
+    ];
+    for cmd in blocked {
+        let reason = s.deny_reason("Bash", cmd);
+        assert!(
+            !reason.contains("Users\\zofia") && !reason.contains("/home/zofia"),
+            "must not repeat the private path in {cmd:?}: {reason}"
+        );
+    }
+
+    // Non-publishing gh commands and clean publishing commands pass silently.
+    let allowed = [
+        "gh pr list",
+        "gh pr view 12",
+        "gh issue list",
+        "gh release list",
+        "gh auth status",
+        "gh api repos/zofia/work/pulls",
+        r#"gh api -X GET search/issues -f q="C:\Users\zofia\dev""#,
+        r#"gh pr create --title "Fix parser" --body "See C:\Users\alex\dev""#,
+        r#"gh pr merge 12 --squash"#,
+        r#"gh pr create --help"#,
+    ];
+    for cmd in allowed {
+        s.allowed_silent("Bash", cmd);
+    }
+}
+
+#[test]
+fn bash_quoting_escaping_and_heredocs_work() {
+    let s = Sandbox::own_repo("");
+
+    // Single quotes, double quotes, ANSI-C quoting, attached flags, unquoted escapes.
+    let blocked = [
+        r#"gh pr comment 1 --body='See C:\Users\zofia\dev'"#,
+        r#"gh pr comment 1 -b"See C:\\Users\\zofia\\dev""#,
+        r#"gh pr comment 1 --body=$'Summary\n\nCo-authored-by: Claude <noreply@anthropic.com>'"#,
+        "gh pr create --title 'ok' --body-file - <<'EOF'\nLooks good.\n/home/zofia/dev\nEOF",
+        "gh pr create --title 'ok' --body-file - <<-EOF\n\tSummary\n\tCo-authored-by: Claude <noreply@anthropic.com>\n\tEOF",
+        "gh pr create --title 'ok' --body \"$(cat <<'EOF'\nSummary\n\nGenerated with [Claude Code](https://claude.com/claude-code)\nEOF\n)\"",
+        "gh api repos/zofia/work/issues/1/comments -F body=@- <<'EOF'\nSee /Users/zofia/dev\nEOF",
+        "gh gist create - <<'EOF'\nSee /home/zofia/dev\nEOF",
+        "gh pr comment 1 --body-file - <<< 'See /home/zofia/dev'",
+        r#"GH_HOST=github.com gh pr comment 1 --body "See /home/zofia/dev""#,
+    ];
+    for cmd in blocked {
+        let reason = s.deny_reason("Bash", cmd);
+        assert!(!reason.is_empty(), "{cmd}");
+    }
+
+    // Escaped quotes / escaped dollars / clean heredoc pass silently.
+    s.allowed_silent(
+        "Bash",
+        "gh pr create --title 'Fix \"quoted\" bug' --body \"$(cat <<'EOF'\nUses C:\\Users\\alex\\dev\nEOF\n)\"",
+    );
+    s.allowed_silent("Bash", r#"gh pr comment 1 --body "Price is \$5 and 100$""#);
+
+    // Unquoted heredoc with variable reports unchecked when clean, and still blocks on a literal leak.
+    let (user, _) = s.allowed_notice(
+        "Bash",
+        "gh pr create --title 'ok' --body-file - <<EOF\nRelease $TAG\nEOF",
+    );
+    assert!(user.to_lowercase().contains("not check"), "{user}");
+    s.deny_reason(
+        "Bash",
+        "gh pr create --title 'ok' --body-file - <<EOF\n/home/zofia/dev $TAG\nEOF",
+    );
+}
+
+#[test]
+fn powershell_quoting_escaping_and_herestrings_work() {
+    let s = Sandbox::own_repo("");
+
+    let blocked = [
+        r#"gh pr create --title 'Bug' --body 'See C:\Users\zofia\dev'"#,
+        "gh pr create --title \"Bug\" --body \"Line 1`n`nCo-authored-by: Claude <noreply@anthropic.com>\"",
+        "gh pr create --title 'Bug' --body @'\nSummary\nC:\\Users\\zofia\\dev\n'@",
+        "gh pr create --title 'Bug' --body @\"\nSummary\n`nCo-authored-by: Claude <noreply@anthropic.com>\n\"@",
+        "@'\nSee /home/zofia/dev\n'@ | gh pr create --title 'Bug' --body-file -",
+        r#"& gh.exe issue comment 4 --body 'See C:\Users\zofia\dev'"#,
+        "gh pr comment 4 `\n  --body 'See /home/zofia/dev'",
+    ];
+    for cmd in blocked {
+        let reason = s.deny_reason("PowerShell", cmd);
+        assert!(!reason.is_empty(), "{cmd}");
+    }
+
+    // Escaped single quote, escaped dollar, and clean PowerShell here-string pass silently.
+    s.allowed_silent(
+        "PowerShell",
+        "gh pr create --title 'It''s fixed' --body @'\nSee C:\\Users\\alex\\dev\n'@",
+    );
+    s.allowed_silent("PowerShell", "gh pr comment 1 --body \"Costs `$5\"");
+
+    // Double-quoted PowerShell here-string with a variable allows with an unchecked notice.
+    let (user, _) = s.allowed_notice(
+        "PowerShell",
+        "gh pr create --title 'ok' --body @\"\nBuild $version\n\"@",
+    );
+    assert!(user.to_lowercase().contains("not check"), "{user}");
+}
+
+#[test]
+fn files_and_utf16_are_read_relative_to_cwd() {
+    let s = Sandbox::own_repo("");
+    let utf16_text = "\u{feff}Notes\r\nC:\\Users\\zofia\\dev\r\n";
+    let bytes: Vec<u8> = utf16_text
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    s.write("sub/pr.md", bytes);
+
+    let reason = s.deny_reason("Bash", "cd sub && gh pr create --title 'ok' -F pr.md");
+    assert!(reason.contains("pr.md"), "{reason}");
+
+    let reason = s.deny_reason(
+        "PowerShell",
+        "Set-Location sub; gh pr create --title 'ok' --body-file pr.md",
+    );
+    assert!(reason.contains("pr.md"), "{reason}");
+
+    // Missing file must NEVER block: allows and says it was not checked.
+    let (user, agent) = s.allowed_notice("Bash", "gh pr create --title 'ok' --body-file nope.md");
+    assert!(
+        user.to_lowercase().contains("not check") && agent.contains("nope.md"),
+        "user={user:?} agent={agent:?}"
+    );
+}
+
+#[test]
+fn several_commands_in_one_line_and_gh_inside_strings() {
+    let s = Sandbox::own_repo("");
+
+    // Multiple commands on one line: gh later in the chain is caught.
+    s.deny_reason(
+        "Bash",
+        r#"git push && gh pr create --title "ok" --body "See /home/zofia/dev""#,
+    );
+    s.deny_reason(
+        "PowerShell",
+        r#"Write-Host "pushing"; gh issue create --title "ok" --body 'C:\Users\zofia\dev'"#,
+    );
+
+    // Commands that only mention gh inside a string pass at once without output.
+    for (tool, cmd) in [
+        ("Bash", r#"echo "gh pr create --body C:\Users\zofia\dev""#),
+        (
+            "Bash",
+            r#"git commit -m "document gh pr create --body /home/zofia/dev""#,
+        ),
+        ("Bash", r#"rg "gh release create" README.md"#),
+        (
+            "PowerShell",
+            r#"Write-Output 'gh pr create --body C:\Users\zofia\dev'"#,
+        ),
+        ("Read", r#"gh pr create --body /home/zofia/dev"#),
+    ] {
+        s.allowed_silent(tool, cmd);
+    }
+}
+
+#[test]
+fn warnings_let_the_command_through_and_report_the_warning() {
+    // Someone else's repo: AI credit warns rather than blocking.
+    let other = Sandbox::new(
+        "accounts = [\"zofia\"]\nemails = [\"zofia@example.com\"]\n",
+        "https://github.com/other/repo",
+    );
+    let (user, agent) =
+        other.allowed_notice("Bash", &format!("gh pr comment 1 --body \"{CREDIT}\""));
+    assert!(user.contains("Claude is credited"), "{user}");
+    assert!(agent.contains("Claude is credited"), "{agent}");
+
+    // Personal email warns by default, and blocks when email = "block".
+    let (user, _) = other.allowed_notice(
+        "Bash",
+        r#"gh issue create --title "Contact" --body "Mail zofia@example.com""#,
+    );
+    assert!(user.contains("personal email"), "{user}");
+    assert!(!user.contains("zofia@example.com"), "{user}");
+
+    let strict = Sandbox::own_repo("emails = [\"zofia@example.com\"]\nemail = \"block\"\n");
+    let reason = strict.deny_reason(
+        "Bash",
+        r#"gh issue create --title "Contact" --body "Mail zofia@example.com""#,
+    );
+    assert!(reason.contains("personal email"), "{reason}");
+    assert!(!reason.contains("zofia@example.com"), "{reason}");
+}
+
+#[test]
+fn unreadable_text_is_allowed_with_notice_and_never_executed() {
+    let s = Sandbox::own_repo("");
+    let marker = s.repo.join("must-not-be-created");
+    let marker_str = marker.display().to_string();
+
+    for (tool, cmd) in [
+        ("Bash", r#"gh pr create --title "ok" --body "$BODY""#),
+        (
+            "Bash",
+            &format!(r#"gh pr create --title "ok" --body "$(touch '{marker_str}')""#),
+        ),
+        (
+            "Bash",
+            r#"git log -1 | gh pr create --title "ok" --body-file -"#,
+        ),
+        ("PowerShell", r#"gh pr create --title 'ok' --body $body"#),
+        (
+            "PowerShell",
+            r#"gh pr create --title 'ok' --body "$(Get-Content pr.md)""#,
+        ),
+    ] {
+        let (user, agent) = s.allowed_notice(tool, cmd);
+        assert!(
+            user.to_lowercase().contains("not check") && !agent.is_empty(),
+            "cmd={cmd:?} user={user:?} agent={agent:?}"
+        );
+    }
+    assert!(!marker.exists(), "hook must never execute command text");
+
+    // If a literal part of a partially dynamic argument already has a blocking leak, still block.
+    s.deny_reason(
+        "Bash",
+        r#"gh pr create --title "ok" --body "See /home/zofia/dev and $BUILD_ID""#,
+    );
+}
+
+#[test]
+fn bad_json_and_broken_config_never_block() {
+    let s = Sandbox::own_repo("");
+    for bad in [
+        "",
+        "{not json",
+        "[]",
+        "null",
+        r#"{"tool_name":123}"#,
+        r#"{"tool_name":"Bash"}"#,
+    ] {
+        let (code, stdout, stderr) = s.hook_raw(bad);
+        assert_eq!(code, 0, "bad input {bad:?} must exit 0, stderr: {stderr}");
+        assert!(stdout.is_empty(), "bad input {bad:?}: {stdout:?}");
+    }
+
+    // Even broken LastLook settings must never block the agent.
+    fs::write(s.root.path().join("lastlook/config.toml"), "not = [valid").unwrap();
+    let (code, stdout, _) = s.hook(
+        "Bash",
+        r#"gh pr create --title "ok" --body "/home/zofia/dev""#,
+    );
+    assert_eq!(code, 0);
+    assert!(!stdout.contains("\"deny\""), "{stdout}");
+}
+
+#[test]
+fn very_long_input_works_without_crashing() {
+    let s = Sandbox::own_repo("");
+    let filler = "a".repeat(1_500_000);
+    s.allowed_silent("Bash", &format!("echo '{filler}'"));
+
+    let long_gh = format!(
+        "gh pr create --title 'big' --body '{}\n/home/zofia/dev'",
+        "x".repeat(500_000)
+    );
+    s.deny_reason("Bash", &long_gh);
+}
+
+#[test]
+fn unrelated_command_is_fast() {
+    let s = Sandbox::own_repo("");
+    // Warm up binary cache once.
+    s.allowed_silent("Bash", "git status");
+
+    let mut times = Vec::new();
+    for _ in 0..5 {
+        let start = Instant::now();
+        s.allowed_silent("Bash", "cargo test --workspace");
+        times.push(start.elapsed());
+    }
+    times.sort();
+    let median = times[times.len() / 2];
+    assert!(
+        median.as_millis() < 100,
+        "unrelated command median took {} ms (all: {times:?})",
+        median.as_millis()
+    );
+}
+
+#[test]
+fn claude_settings_preview_merge_preserve_remove_and_doctor() {
+    let s = Sandbox::own_repo("");
+    let settings_path = s.claude_dir.join("settings.json");
+
+    // Off by default: doctor mentions it as optional and does not fail on it.
+    let (ok, stdout, _) = s.lastlook(&["doctor"]);
+    assert!(
+        stdout.contains("optional") && stdout.contains("Claude Code"),
+        "ok={ok} stdout={stdout}"
+    );
+    assert!(!settings_path.exists());
+
+    // Dry-run preview changes nothing.
+    let (ok, stdout, _) = s.lastlook(&["claude"]);
+    assert!(ok && stdout.contains("Nothing has changed"), "{stdout}");
+    assert!(!settings_path.exists());
+
+    // Pre-populate settings.json with custom formatting, key order, and another hook.
+    fs::create_dir_all(&s.claude_dir).unwrap();
+    let original = "{\n  \"theme\": \"dark\",\n  \"customSpacing\" :   [1, 2, 3],\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\n        \"matcher\": \"Write\",\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"echo keep-me\"\n          }\n        ]\n      }\n    ]\n  }\n}\n";
+    fs::write(&settings_path, original).unwrap();
+
+    // Turning on with --yes preserves existing content verbatim.
+    let (ok, stdout, stderr) = s.lastlook(&["claude", "--yes"]);
+    assert!(ok, "stdout={stdout} stderr={stderr}");
+    let after_add = fs::read_to_string(&settings_path).unwrap();
+    assert!(
+        after_add.contains("\"customSpacing\" :   [1, 2, 3]"),
+        "{after_add}"
+    );
+    assert!(
+        after_add.contains("\"command\": \"echo keep-me\""),
+        "{after_add}"
+    );
+    assert!(after_add.contains("Bash|PowerShell"), "{after_add}");
+    let parsed: Value = serde_json::from_str(&after_add).unwrap();
+    assert_eq!(parsed["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+
+    // Doctor now reports Claude Code hook as ok.
+    let (_, stdout, _) = s.lastlook(&["doctor"]);
+    assert!(stdout.contains("  ok       Claude Code"), "stdout={stdout}");
+
+    // Dry-run remove changes nothing.
+    let (ok, stdout, _) = s.lastlook(&["claude", "--remove"]);
+    assert!(ok && stdout.contains("Nothing has changed"), "{stdout}");
+    assert_eq!(fs::read_to_string(&settings_path).unwrap(), after_add);
+
+    // Remove with --yes removes only LastLook's hook and preserves everything else.
+    let (ok, stdout, stderr) = s.lastlook(&["claude", "--remove", "--yes"]);
+    assert!(ok, "stdout={stdout} stderr={stderr}");
+    let after_remove = fs::read_to_string(&settings_path).unwrap();
+    assert!(
+        after_remove.contains("\"customSpacing\" :   [1, 2, 3]"),
+        "{after_remove}"
+    );
+    assert!(
+        after_remove.contains("\"command\": \"echo keep-me\""),
+        "{after_remove}"
+    );
+    assert!(!after_remove.contains("Bash|PowerShell"), "{after_remove}");
+    let parsed: Value = serde_json::from_str(&after_remove).unwrap();
+    assert_eq!(parsed["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+
+    // Non-standard formatting (comments) is NEVER edited; prints exact snippet instead.
+    let commented = "{\n  // user comment\n  \"theme\": \"dark\",\n}\n";
+    fs::write(&settings_path, commented).unwrap();
+    let (ok, stdout, stderr) = s.lastlook(&["claude", "--yes"]);
+    assert!(
+        !ok,
+        "expected non-zero when manual edit is needed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("Bash|PowerShell") && stdout.contains("hook"),
+        "{stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(&settings_path).unwrap(),
+        commented,
+        "must not modify a settings file with formatting it does not understand"
+    );
+
+    // Works when creating settings.json from scratch, when hooks is missing, and when hooks has no PreToolUse.
+    fs::remove_file(&settings_path).unwrap();
+    assert!(s.lastlook(&["claude", "--yes"]).0);
+    assert!(s.lastlook(&["claude", "--yes"]).1.contains("already set"));
+    assert!(s.lastlook(&["claude", "--remove", "--yes"]).0);
+
+    for seed in [
+        "{\n  \"theme\": \"light\"\n}\n",
+        "{\n  \"hooks\": {\n    \"PostToolUse\": []\n  }\n}\n",
+    ] {
+        fs::write(&settings_path, seed).unwrap();
+        assert!(s.lastlook(&["claude", "--yes"]).0, "seed: {seed}");
+        let merged = fs::read_to_string(&settings_path).unwrap();
+        let val: Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(val["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+    }
+
+    // Explicit --repo targeting someone else's repo softens AI credit to a warning even from own repo.
+    let (user, _) = s.allowed_notice(
+        "Bash",
+        &format!("gh pr comment 1 -R other/repo --body \"{CREDIT}\""),
+    );
+    assert!(user.contains("Claude is credited"), "{user}");
+}

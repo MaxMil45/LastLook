@@ -56,6 +56,7 @@ impl World {
             .env("GIT_CONFIG_GLOBAL", self.root.path().join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("LASTLOOK_HOME", self.root.path().join("home"))
+            .env("CLAUDE_CONFIG_DIR", self.root.path().join("claude"))
             .env("USERNAME", "zofia")
             .env("USER", "zofia")
             .env("LOGNAME", "zofia")
