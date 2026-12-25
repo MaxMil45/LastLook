@@ -354,26 +354,30 @@ fn add_secrets(leaks: Result<Vec<secrets::Leak>, String>, report: &mut Report) {
             // One line can hold several, and one entry for the line is enough.
             let mut seen = HashSet::new();
             for leak in leaks {
-                let line = leak.start_line.to_string();
-                let id = id(&[
-                    b"secret",
-                    leak.rule.as_bytes(),
-                    leak.file.as_bytes(),
-                    line.as_bytes(),
-                ]);
-                if seen.insert((id.clone(), leak.commit.clone())) {
-                    report.findings.push(Finding {
-                        kind: Kind::Secret,
-                        blocks: true,
-                        id,
-                        place: format!("{} line {line}", leak.file),
-                        what: format!("Possible secret ({})", leak.rule),
-                        commit: leak.commit,
-                    });
+                let finding = secret(leak);
+                if seen.insert((finding.id.clone(), finding.commit.clone())) {
+                    report.findings.push(finding);
                 }
             }
         }
         Err(reason) => report.unchecked.push(format!("secrets ({reason})")),
+    }
+}
+
+pub(crate) fn secret(leak: secrets::Leak) -> Finding {
+    let line = leak.start_line.to_string();
+    Finding {
+        kind: Kind::Secret,
+        blocks: true,
+        id: id(&[
+            b"secret",
+            leak.rule.as_bytes(),
+            leak.file.as_bytes(),
+            line.as_bytes(),
+        ]),
+        place: format!("{} line {line}", leak.file),
+        what: format!("Possible secret ({})", leak.rule),
+        commit: leak.commit,
     }
 }
 

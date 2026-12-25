@@ -116,6 +116,20 @@ because others may already have a copy.
 | `lastlook claude` | Preview turning on Claude Code checks for `gh` commands and GitHub MCP PR/issue/comment/review/file/merge tools (off by default; add `--yes` to enable, `--remove --yes` to turn off) |
 | `lastlook install`, `lastlook uninstall` | Turn it on or off for one project |
 
+### Secrets in Claude Code
+
+With [gitleaks](https://github.com/gitleaks/gitleaks#stdin) installed, the Claude Code hook checks
+the text it can read, including titles, comments, commit messages and GitHub MCP file contents.
+It sends them through one local pipe per tool call. It saves no copy and reports the rule and
+location without showing the key. If gitleaks is missing, fails or takes longer than three seconds,
+the hook says secrets were not checked. Other checks still apply.
+
+For a matching checkout, the hook uses its gitleaks settings. For MCP files it also uses the original
+path and line for `lastlook allow` and `.gitleaksignore` exceptions, and honours path allowlists.
+Gitleaks sees one stream without filenames, so rules that require a filename to detect a key or
+combine path and content conditions can differ from a push. Calls targeting a different repo or
+several checkouts use no checkout-specific exceptions.
+
 ## When a project wants AI help credited
 
 Some projects, employers and courses require you to say when AI helped. LastLook is not for hiding that.
@@ -142,8 +156,7 @@ With `require`, credits are welcome and you get a reminder when none of the new 
   encoded file contents and content over 10 MB, or hook inputs over 16 MB, are reported as not
   checked; reading tools stay quiet; `lastlook doctor` reports when an existing Claude Code hook has
   an older matcher or arguments and says to run `lastlook claude --remove --yes` then
-  `lastlook claude --yes`). Secrets are not yet looked for by `lastlook hook agent`, and GitHub MCP
-  gist and granular update/review tools are not yet covered.
+  `lastlook claude --yes`). GitHub MCP gist and granular update/review tools are not yet covered.
 - It cannot look inside videos, older `.doc` files or files with a password. In a push it searches them
   only for your username, and skips files over 10 MB. The report says so.
 - In a PDF, it cannot tell that a black box covers text that is still there, or read words in a scanned
