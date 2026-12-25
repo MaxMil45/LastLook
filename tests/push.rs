@@ -602,3 +602,76 @@ fn a_repo_that_cannot_be_copied_is_not_reported_as_fine() {
     );
     assert!(!w.lastlook(&["github", "--", "--help"]).0);
 }
+
+#[test]
+fn the_doctor_finds_what_is_missing_and_changes_nothing() {
+    let w = World::new("accounts = [\"zofia\"]\nemails = [\"zofia@example.com\"]");
+    let folder = w.root.path().display().to_string();
+    let config = || fs::read_to_string(w.root.path().join("gitconfig")).unwrap();
+    let before = config();
+    let (ok, text) = w.lastlook(&["doctor", &folder]);
+    assert!(
+        !ok && text.contains("Git publishes zofia@example.com"),
+        "{text}"
+    );
+    assert!(
+        text.contains("1 project checked before every push"),
+        "{text}"
+    );
+    assert!(text.contains("optional New projects"), "{text}");
+    assert_eq!(config(), before);
+
+    let private = "1+zofia@users.noreply.github.com";
+    w.git(&["config", "--global", "user.email", private]);
+    let (_, text) = w.lastlook(&["doctor"]);
+    assert!(text.contains("publishes a private email"), "{text}");
+    // An address chosen for one project is only a problem when it is the personal one.
+    w.git(&["config", "user.email", "zofia@work.example"]);
+    assert!(
+        !w.lastlook(&["doctor"])
+            .1
+            .contains("1 project set to publish")
+    );
+    w.git(&["config", "user.email", "zofia@example.com"]);
+    assert!(
+        w.lastlook(&["doctor"])
+            .1
+            .contains("1 project set to publish")
+    );
+
+    let hook = w.repo.join(".git/hooks/pre-push");
+    let script = fs::read_to_string(&hook).unwrap();
+    fs::write(&hook, script.replace("lastlook='", "lastlook='/gone")).unwrap();
+    assert!(w.lastlook(&["doctor"]).1.contains("where it no longer is"));
+    assert!(w.lastlook(&["uninstall"]).0);
+    assert!(w.lastlook(&["doctor"]).1.contains("1 project not checked"));
+    w.git(&["config", "core.hooksPath", ".husky"]);
+    assert!(w.lastlook(&["doctor"]).1.contains("folder of their own"));
+    fs::create_dir(w.repo.join(".husky")).unwrap();
+    for name in ["pre-push", "commit-msg"] {
+        w.write(
+            &format!(".husky/{name}"),
+            format!("lastlook hook {name} \"$@\""),
+        );
+    }
+    assert!(w.lastlook(&["doctor"]).1.contains("1 project checked"));
+}
+
+#[test]
+fn setup_offers_a_private_address_before_changing_anything() {
+    let w = World::new("");
+    let folder = w.root.path().display().to_string();
+    let (ok, text) = w.lastlook(&["setup", &folder]);
+    assert!(
+        ok && text.contains("zofia@example.com in every commit"),
+        "{text}"
+    );
+    assert!(text.contains("Add --private-email"), "{text}");
+    let (_, text) = w.lastlook(&["setup", &folder, "--private-email"]);
+    assert!(
+        text.contains("would use your private GitHub address"),
+        "{text}"
+    );
+    let email = w.git(&["config", "--global", "user.email"]);
+    assert_eq!(email.trim(), "zofia@example.com");
+}

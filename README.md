@@ -63,6 +63,15 @@ Then turn it on, with your GitHub username so that it knows which repos are your
 lastlook setup ~/code --account your-name --new-projects --yes
 ```
 
+If Git puts your personal email in your commits, add `--private-email` to use the private address GitHub
+gives you instead. This changes new commits only.
+
+Not sure everything is in place? This says what is missing and how to fix it, and changes nothing:
+
+```sh
+lastlook doctor ~/code
+```
+
 `--new-projects` also covers projects you create or clone later. Hooks you already have keep working.
 If a project keeps its hooks in its own folder, as Husky does, LastLook leaves it alone and tells you
 which line to add.

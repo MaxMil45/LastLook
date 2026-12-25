@@ -1,6 +1,8 @@
 mod config;
 mod credit;
+mod doctor;
 mod documents;
+mod email;
 mod files;
 mod git;
 mod hooks;
@@ -15,6 +17,7 @@ mod secrets;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use email::Address;
 use git::{Range, Repo};
 use report::Wording;
 use std::{fs, io::Read, path::PathBuf, process::ExitCode};
@@ -83,9 +86,17 @@ enum Task {
         /// Also add the check to projects you create or clone later
         #[arg(long)]
         new_projects: bool,
+        /// Use your private GitHub address in new commits, instead of a personal one
+        #[arg(long)]
+        private_email: bool,
         /// Make the changes instead of only listing them
         #[arg(long)]
         yes: bool,
+    },
+    /// Say what is missing, and how to fix it. Changes nothing
+    Doctor {
+        /// Folders with your projects. Leave out for the project you are in
+        folders: Vec<PathBuf>,
     },
     /// Check every push from this project
     Install,
@@ -153,8 +164,10 @@ fn run(task: Task) -> Result<bool> {
             folders,
             account,
             new_projects,
+            private_email,
             yes,
-        } => setup(&folders, account, new_projects, yes),
+        } => setup(&folders, account, new_projects, private_email, yes),
+        Task::Doctor { folders } => doctor::run(&folders),
         Task::File { files, wait, list } => {
             let result = look_inside(&files, list);
             if wait {
@@ -385,6 +398,7 @@ fn setup(
     folders: &[PathBuf],
     accounts: Vec<String>,
     new_projects: bool,
+    private_email: bool,
     yes: bool,
 ) -> Result<bool> {
     let mut found: Vec<_> = folders.iter().flat_map(|f| hooks::projects(f)).collect();
@@ -395,6 +409,17 @@ fn setup(
             report::count(found.len(), "project")
         );
         found.iter().for_each(|p| println!("  {}", p.display()));
+        if let Address::Personal(address) = email::of_computer() {
+            println!("\nGit publishes {address} in every commit you make.");
+            println!(
+                "{}",
+                if private_email {
+                    "New commits would use your private GitHub address instead."
+                } else {
+                    "Add --private-email to use your private GitHub address instead."
+                }
+            );
+        }
         println!("\nNothing has changed. Run this again with --yes to go ahead.");
         return Ok(true);
     }
@@ -430,6 +455,29 @@ fn setup(
         }
     }
     let mut failed = false;
+    if private_email && let old @ (Address::Personal(_) | Address::Missing) = email::of_computer() {
+        match email::make_private() {
+            Ok(address) => {
+                println!("New commits will use {address}. Older ones keep the address they have.");
+                // Settings from an earlier setup may not know about the address yet.
+                if let Address::Personal(old) = old
+                    && !config::personal()?
+                        .emails
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(&old))
+                {
+                    println!(
+                        "To be warned about {old}, add it to emails in {}",
+                        settings.display()
+                    );
+                }
+            }
+            Err(e) => {
+                failed = true;
+                println!("Your email address was not changed: {e:#}");
+            }
+        }
+    }
     for project in &found {
         match hooks::install(&Repo::at(project)) {
             Ok(()) => println!("  added    {}", project.display()),
