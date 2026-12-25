@@ -11,10 +11,17 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{
     env, fs,
+    io::Write,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
-const MATCHER: &str = "^(Bash|PowerShell|mcp__.*__(create_pull_request|update_pull_request|create_issue|update_issue|issue_write|add_issue_comment|add_comment_to_pending_review|add_reply_to_pull_request_comment|pull_request_review_write|create_pull_request_review|create_or_update_file|push_files|delete_file|merge_pull_request|enable_pull_request_auto_merge))$";
+static MATCHER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "^(Bash|PowerShell|mcp__.*__({}))$",
+        crate::agent::GITHUB_MCP_TOOLS.join("|")
+    )
+});
 const ARGS: &[&str] = &["hook", "agent"];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -63,7 +70,7 @@ fn status_in(value: &Value) -> Status {
     let mut found = false;
     let mut outdated: Option<(bool, bool)> = None;
     for group in groups {
-        let matcher_ok = group.get("matcher").and_then(Value::as_str) == Some(MATCHER);
+        let matcher_ok = group.get("matcher").and_then(Value::as_str) == Some(MATCHER.as_str());
         let Some(handlers) = group.get("hooks").and_then(Value::as_array) else {
             continue;
         };
@@ -100,8 +107,8 @@ fn status_in(value: &Value) -> Status {
     }
 }
 
-/// Turns the Claude Code hook on or off. Previews the change unless `yes` is true.
-pub fn run(remove: bool, yes: bool) -> Result<bool> {
+/// Adds, refreshes or removes the Claude Code hook. Previews the change unless `yes` is true.
+pub fn run(remove: bool, update: bool, yes: bool) -> Result<bool> {
     let path = settings_path()?;
     let exe = env::current_exe()?.to_string_lossy().into_owned();
     let entry = hook_group_json(&exe);
@@ -116,6 +123,10 @@ pub fn run(remove: bool, yes: bool) -> Result<bool> {
         Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),
     };
 
+    if update {
+        return run_update(&path, existing.as_deref(), &exe, yes);
+    }
+
     if let Some(raw) = &existing
         && let Ok(parsed) = serde_json::from_str::<Value>(raw)
         && has_our_hook(&parsed)
@@ -127,18 +138,14 @@ pub fn run(remove: bool, yes: bool) -> Result<bool> {
                     path.display(),
                     describe_outdated(matcher, args)
                 );
-                println!(
-                    "To update it, run: lastlook claude --remove --yes, then: lastlook claude --yes"
-                );
+                println!("To update it, run: lastlook claude --update --yes");
             }
             Status::Broken => {
                 println!(
                     "LastLook's Claude Code hook in {} points to LastLook where it no longer is.",
                     path.display()
                 );
-                println!(
-                    "To fix it, run: lastlook claude --remove --yes, then: lastlook claude --yes"
-                );
+                println!("To fix it, run: lastlook claude --update --yes");
             }
             _ => {
                 println!(
@@ -191,6 +198,51 @@ pub fn run(remove: bool, yes: bool) -> Result<bool> {
         path.display()
     );
     println!("To turn it off: lastlook claude --remove --yes");
+    Ok(true)
+}
+
+fn run_update(path: &Path, raw: Option<&str>, exe: &str, yes: bool) -> Result<bool> {
+    let parsed = raw
+        .map(serde_json::from_str::<Value>)
+        .transpose()
+        .context("Could not parse Claude Code settings. Nothing has changed.")?;
+    match parsed.as_ref().map(status_in).unwrap_or(Status::Off) {
+        Status::Off => {
+            anyhow::bail!("LastLook is not set up for Claude Code. Run: lastlook claude")
+        }
+        Status::Active => {
+            println!("LastLook's Claude Code hook is already up to date.");
+            return Ok(true);
+        }
+        _ => {}
+    }
+    let raw = raw.context("Missing Claude Code settings")?;
+    let updated = merge_update(raw, exe)
+        .context("Could not safely identify a single LastLook hook. Nothing has changed.")?;
+    if !yes {
+        println!(
+            "LastLook would refresh its PreToolUse matcher and command in {}.",
+            path.display()
+        );
+        println!("Nothing has changed. Run this again with --yes to go ahead.");
+        return Ok(true);
+    }
+
+    // Stage alongside the destination so replacement is a single rename.
+    let dest = path.canonicalize()?;
+    let mut temp =
+        tempfile::NamedTempFile::new_in(dest.parent().context("Missing settings folder")?)?;
+    temp.write_all(updated.as_bytes())?;
+    temp.as_file()
+        .set_permissions(fs::metadata(&dest)?.permissions())?;
+    temp.as_file().sync_all()?;
+    anyhow::ensure!(
+        fs::read_to_string(&dest)? == raw,
+        "Settings changed during the update. Please retry."
+    );
+    temp.persist(&dest)
+        .with_context(|| format!("Could not replace {}", path.display()))?;
+    println!("Updated LastLook's Claude Code hook in {}.", path.display());
     Ok(true)
 }
 
@@ -260,7 +312,7 @@ pub fn describe_outdated(matcher: bool, args: bool) -> &'static str {
 
 fn hook_group_json(exe: &str) -> String {
     let group = json!({
-        "matcher": MATCHER,
+        "matcher": MATCHER.as_str(),
         "hooks": [
             {
                 "type": "command",
@@ -301,7 +353,20 @@ fn is_our_handler(handler: &Value) -> bool {
         return is_hook_agent && is_lastlook_exe(cmd);
     }
     // Also recognise a manually pasted shell-form command.
-    cmd.to_lowercase().contains("lastlook") && cmd.contains("hook agent")
+    let Some(program) = cmd.trim().strip_suffix(" hook agent") else {
+        return false;
+    };
+    let program = program.trim_end();
+    let executable = program
+        .strip_prefix('"')
+        .and_then(|p| p.strip_suffix('"'))
+        .or_else(|| {
+            program
+                .strip_prefix('\'')
+                .and_then(|p| p.strip_suffix('\''))
+        })
+        .or_else(|| (!program.contains(char::is_whitespace)).then_some(program));
+    executable.is_some_and(is_lastlook_exe)
 }
 
 fn handler_args_current(handler: &Value) -> bool {
@@ -426,6 +491,60 @@ fn merge_add(raw: &str, group_json: &str) -> Option<String> {
     Some(updated)
 }
 
+fn unique_member(raw: &str, start: usize, key: &str) -> Option<usize> {
+    let (entries, _) = scan_object(raw, start)?;
+    let mut matches = entries.iter().filter(|entry| entry.key == key);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first.val_start)
+}
+
+fn merge_update(raw: &str, exe: &str) -> Option<String> {
+    let pre = find_pretooluse_array(raw)?;
+    let (groups, _) = scan_array(raw, pre)?;
+    let mut edit = None;
+    for (start, end) in groups {
+        let group: Value = serde_json::from_str(&raw[start..end]).ok()?;
+        let Some(handlers) = group.get("hooks").and_then(Value::as_array) else {
+            continue;
+        };
+        for (index, handler) in handlers
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| is_our_handler(h))
+        {
+            if edit.is_some() {
+                return None;
+            }
+            let inner = unique_member(raw, start, "hooks")?;
+            let (items, close) = scan_array(raw, inner)?;
+            let (hs, _) = items[index];
+            if scan_object(raw, hs)?.0.len() != handler.as_object()?.len()
+                || scan_object(raw, start)?.0.len() != group.as_object()?.len()
+            {
+                return None;
+            }
+            let mut refreshed = handler.clone();
+            refreshed["command"] = json!(exe);
+            refreshed["args"] = json!(ARGS);
+            let mut replacement = group.clone();
+            replacement["matcher"] = json!(MATCHER.as_str());
+            replacement["hooks"] = json!([refreshed]);
+            let new_group = serde_json::to_string_pretty(&replacement).ok()?;
+            // Leave shared handlers under their original matcher, verbatim.
+            let text = if items.len() == 1 {
+                format!("{}{}{}", &raw[..start], new_group, &raw[end..])
+            } else {
+                let mut text = remove_array_item(raw, inner, close, &items, index);
+                text.insert_str(start, &format!("{new_group},\n      "));
+                text
+            };
+            edit = Some(text);
+        }
+    }
+    let updated = edit?;
+    (status_in(&serde_json::from_str(&updated).ok()?) == Status::Active).then_some(updated)
+}
+
 fn merge_remove(raw: &str) -> Option<String> {
     let parsed: Value = serde_json::from_str(raw).ok()?;
     if !parsed.is_object() {
@@ -484,12 +603,9 @@ fn merge_remove(raw: &str) -> Option<String> {
 }
 
 fn find_pretooluse_array(raw: &str) -> Option<usize> {
-    let root_start = skip_ws(raw, 0);
-    let (root_entries, _) = scan_object(raw, root_start)?;
-    let hooks_entry = root_entries.iter().find(|e| e.key == "hooks")?;
-    let (hooks_entries, _) = scan_object(raw, hooks_entry.val_start)?;
-    let pre_entry = hooks_entries.iter().find(|e| e.key == "PreToolUse")?;
-    (raw.as_bytes().get(pre_entry.val_start) == Some(&b'[')).then_some(pre_entry.val_start)
+    let hooks = unique_member(raw, skip_ws(raw, 0), "hooks")?;
+    let pre = unique_member(raw, hooks, "PreToolUse")?;
+    (raw.as_bytes().get(pre) == Some(&b'[')).then_some(pre)
 }
 
 fn insert_object_member(

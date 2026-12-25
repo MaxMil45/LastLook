@@ -80,8 +80,11 @@ enum Task {
         #[arg(long)]
         remove: bool,
     },
-    /// Check gh commands in Claude Code before they publish text
+    /// Check gh commands and GitHub MCP tools in Claude Code before publishing
     Claude {
+        /// Refresh the installed hook for this version (preview unless --yes)
+        #[arg(long, conflicts_with = "remove")]
+        update: bool,
         /// Turn the Claude Code check off again
         #[arg(long)]
         remove: bool,
@@ -223,7 +226,11 @@ fn run(task: Task) -> Result<bool> {
             );
             Ok(true)
         }
-        Task::Claude { remove, yes } => claude::run(remove, yes),
+        Task::Claude {
+            remove,
+            update,
+            yes,
+        } => claude::run(remove, update, yes),
         Task::Install => {
             hooks::install(&here)?;
             println!("LastLook now checks every push from this project.");
