@@ -74,13 +74,26 @@ fn rows(out: &mut String, findings: &[&Finding], list: Option<&str>) {
     }
 }
 
+/// What the text is, which decides how to fix it.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Fix {
+    /// Commits and tags that are not published yet.
+    Commits,
+    /// Already public, so amending is the wrong advice.
+    Published,
+    /// A message that is about to be committed.
+    Message,
+    /// Loose text, such as a pull request description.
+    Text,
+    Files,
+}
+
 pub struct Wording {
     /// Printed when something stops, such as "PUSH STOPPED".
     pub stopped: &'static str,
     /// Such as "3 new commits".
     pub subject: String,
-    /// False when the commits are already published, so amending is the wrong advice.
-    pub can_amend: bool,
+    pub fix: Fix,
     /// The command that shows everything. `None` when this already does.
     pub list: Option<&'static str>,
 }
@@ -195,15 +208,42 @@ fn help(out: &mut String, report: &Report, wording: &Wording, has: &dyn Fn(Kind)
     tips.iter().for_each(|tip| {
         let _ = writeln!(out, "  {tip}");
     });
-    if report.commits > 0 {
-        let advice = if wording.can_amend {
-            "Change the commit itself (git commit --amend for the latest, git rebase -i for older ones).\n  \
-             A new commit on top is not enough: the old one would still be published."
-        } else {
+    let found = |start: &str| report.findings.iter().any(|f| f.place.starts_with(start));
+    let mut advice = vec![];
+    match wording.fix {
+        Fix::Commits => {
+            if report.commits > 0 {
+                advice.push(
+                    "Change the commit itself (git commit --amend for the latest, git rebase -i for older ones).\n  \
+                     A new commit on top is not enough: the old one would still be published.",
+                );
+            }
+            if found("in the message") {
+                advice.push(
+                    "In a message: git commit --amend rewords the latest commit, and \"reword\" in git rebase -i an older one.",
+                );
+            }
+            if found("in tag ") {
+                advice.push("In a tag: make it again with another message (git tag -f -a <name>).");
+            }
+        }
+        Fix::Published => advice.push(
             "Anything already published can only be removed by rewriting history, which affects everyone \
-             using the repo."
-        };
-        let _ = writeln!(out, "  {advice}");
+             using the repo.",
+        ),
+        Fix::Message if report.blocks() => {
+            advice.push("Nothing was committed. Change the message, then commit again.");
+        }
+        Fix::Message | Fix::Text | Fix::Files => {}
+    }
+    for line in advice {
+        let _ = writeln!(out, "  {line}");
+    }
+    let can_allow = match wording.fix {
+        Fix::Files => false,
+        _ => report.findings.iter().any(|f| !f.id.is_empty()),
+    };
+    if can_allow {
         let _ = writeln!(
             out,
             "  False alarm? lastlook allow <id> --reason \"why it is fine\""
@@ -234,7 +274,7 @@ mod tests {
         let mut wording = Wording {
             stopped: "FOUND",
             subject: "a test".into(),
-            can_amend: false,
+            fix: Fix::Published,
             list: Some("lastlook check --list"),
         };
         let text = write(&report, &wording);

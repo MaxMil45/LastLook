@@ -11,7 +11,11 @@ use crate::{
     pdfs, photos, private, secrets,
 };
 use anyhow::Result;
-use std::{collections::HashSet, fs, path::PathBuf};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -107,6 +111,22 @@ pub struct Scan<'a> {
     pub only_secrets: bool,
 }
 
+/// What someone wrote in a commit or a tag.
+struct Message<'a> {
+    /// Empty for a tag.
+    commit: &'a str,
+    /// Such as "in the message".
+    place: String,
+    text: &'a str,
+}
+
+/// An annotated tag.
+struct Tag {
+    name: String,
+    tagger: String,
+    message: String,
+}
+
 impl Scan<'_> {
     pub fn run(&self, range: &Range) -> Result<Report> {
         let commits = self.repo.commits(range)?;
@@ -121,40 +141,74 @@ impl Scan<'_> {
         } else {
             report
                 .checked
-                .extend(["AI credit", "file paths", "file names", "email"]);
+                .extend(["AI credit", "file paths", "file names"]);
+            if looks_for_email(self.personal) {
+                report.checked.push("email");
+            }
         }
-        if !commits.is_empty() {
+        let tags: Vec<_> = range
+            .from
+            .iter()
+            .filter_map(|sha| self.repo.tag(sha))
+            .map(|(name, tagger, message)| Tag {
+                name,
+                tagger,
+                message,
+            })
+            .collect();
+        if !commits.is_empty() || !tags.is_empty() {
             let top = self.repo.top()?;
             let shas: Vec<_> = commits.iter().map(|c| c.sha.as_str()).collect();
+            let of_commits = commits.iter().map(|c| Message {
+                commit: &c.sha,
+                place: "in the message".into(),
+                text: &c.message,
+            });
+            let of_tags = tags.iter().map(|t| Message {
+                commit: "",
+                place: format!("in tag {}", t.name),
+                text: &t.message,
+            });
+            let messages: Vec<_> = of_commits.chain(of_tags).collect();
             // gitleaks is the slowest part, so it runs alongside the rest.
             std::thread::scope(|scope| {
-                let leaks = scope.spawn(|| secrets::find(&top, &shas));
+                let in_files = scope.spawn(|| match shas.is_empty() {
+                    true => Ok(vec![]),
+                    false => secrets::find(&top, &shas),
+                });
+                let in_messages = scope.spawn(|| {
+                    let texts: Vec<_> = messages.iter().map(|m| m.text).collect();
+                    secrets::in_texts(&top, &texts, secrets::LONG)
+                });
                 if !self.only_secrets {
                     self.messages(&commits, range, &mut report)?;
-                    self.lines(range, &mut report)?;
+                    if !commits.is_empty() {
+                        self.lines(range, &mut report)?;
+                    }
+                    self.tags(&tags, &mut report)?;
                 }
-                let leaks = leaks
-                    .join()
-                    .unwrap_or_else(|_| Err("the check crashed".into()));
-                add_secrets(leaks, &mut report);
+                let crashed = || String::from("the check crashed");
+                let in_files = in_files.join().unwrap_or_else(|_| Err(crashed()));
+                let in_messages = in_messages.join().unwrap_or_else(|_| Err(crashed()));
+                add_secrets(in_files, in_messages, &messages, &mut report);
                 anyhow::Ok(())
             })?;
-        }
-        if !self.only_secrets {
-            self.tags(range, &mut report)?;
         }
         let allowed: HashSet<_> = self.project.allow.iter().map(|a| a.id.as_str()).collect();
         report.findings.retain(|f| !allowed.contains(f.id.as_str()));
         Ok(report)
     }
 
-    fn tags(&self, range: &Range, report: &mut Report) -> Result<()> {
-        for sha in &range.from {
-            let Some((name, tagger, message)) = self.repo.tag(sha) else {
-                continue;
-            };
+    fn tags(&self, tags: &[Tag], report: &mut Report) -> Result<()> {
+        let emails = Listed::new(self.personal)?;
+        for tag in tags {
+            let Tag {
+                name,
+                tagger,
+                message,
+            } = tag;
             let policy = policy(self.personal, self.project, self.url);
-            let found = text(&message, &policy, self.personal)?.findings;
+            let found = text(message, &policy, self.personal)?.findings;
             report.findings.extend(found.into_iter().map(|f| Finding {
                 place: format!("in tag {name}, {}", f.place),
                 id: id(&[
@@ -165,6 +219,7 @@ impl Scan<'_> {
                 ]),
                 ..f
             }));
+            add_message_emails(&emails, "", &format!("in tag {name}"), message, report);
             let mine = self.personal.emails.iter();
             if self.personal.email != Level::Off
                 && mine
@@ -187,7 +242,11 @@ impl Scan<'_> {
 
     fn messages(&self, commits: &[Commit], range: &Range, report: &mut Report) -> Result<()> {
         let policy = policy(self.personal, self.project, self.url);
+        if commits.is_empty() {
+            return Ok(());
+        }
         let paths = Matcher::new(&config::usernames(self.personal))?;
+        let emails = Listed::new(self.personal)?;
         let mut credited = false;
         for commit in commits {
             let people = [&commit.author, &commit.committer];
@@ -224,6 +283,13 @@ impl Scan<'_> {
                     report,
                 );
             }
+            add_message_emails(
+                &emails,
+                &commit.sha,
+                "in the message",
+                &commit.message,
+                report,
+            );
             let mine = |email: &str| {
                 self.personal
                     .emails
@@ -347,20 +413,66 @@ impl Scan<'_> {
     }
 }
 
-fn add_secrets(leaks: Result<Vec<secrets::Leak>, String>, report: &mut Report) {
-    match leaks {
-        Ok(leaks) => {
-            report.checked.push("secrets");
-            // One line can hold several, and one entry for the line is enough.
-            let mut seen = HashSet::new();
-            for leak in leaks {
-                let finding = secret(leak);
-                if seen.insert((finding.id.clone(), finding.commit.clone())) {
-                    report.findings.push(finding);
+fn looks_for_email(personal: &Personal) -> bool {
+    personal.email != Level::Off && !personal.emails.is_empty()
+}
+
+fn add_secrets(
+    in_files: Result<Vec<secrets::Leak>, String>,
+    in_messages: Result<Vec<(usize, secrets::Leak)>, String>,
+    messages: &[Message],
+    report: &mut Report,
+) {
+    match (&in_files, &in_messages) {
+        (Ok(_), Ok(_)) => report.checked.push("secrets"),
+        (Err(why), Err(_)) => {
+            report.unchecked.push(format!("secrets ({why})"));
+        }
+        _ => {
+            for (error, place) in [
+                (in_files.as_ref().err(), "secrets in files"),
+                (in_messages.as_ref().err(), "secrets in messages"),
+            ] {
+                match error {
+                    None => report.checked.push(place),
+                    Some(why) => report.unchecked.push(format!("{place} ({why})")),
                 }
             }
         }
-        Err(reason) => report.unchecked.push(format!("secrets ({reason})")),
+    }
+    // One line can hold several, and one entry for the line is enough.
+    let mut seen = HashSet::new();
+    let of_files = in_files.into_iter().flatten().map(secret);
+    let of_messages = in_messages.into_iter().flatten().map(|(index, leak)| {
+        let message = &messages[index];
+        let place = format!("{}, line {}", message.place, leak.start_line);
+        message_secret(&leak, message.commit, place, message.text)
+    });
+    for finding in of_files.chain(of_messages) {
+        let place = match finding.commit.is_empty() {
+            true => finding.place.clone(),
+            false => finding.commit.clone(),
+        };
+        if seen.insert((finding.id.clone(), place)) {
+            report.findings.push(finding);
+        }
+    }
+}
+
+/// The id comes from the lines themselves, so it stays the same in a rewritten commit and does not
+/// also cover another message with something on the same line.
+fn message_secret(leak: &secrets::Leak, commit: &str, place: String, text: &str) -> Finding {
+    let first = leak.start_line.saturating_sub(1) as usize;
+    let count = (leak.end_line.saturating_sub(leak.start_line) + 1) as usize;
+    let lines = text.lines().skip(first).take(count).map(str::trim);
+    let lines = lines.collect::<Vec<_>>().join("\n");
+    Finding {
+        kind: Kind::Secret,
+        blocks: true,
+        commit: commit.into(),
+        place,
+        what: format!("Possible secret ({})", leak.rule),
+        id: id(&[b"message secret", leak.rule.as_bytes(), lines.as_bytes()]),
     }
 }
 
@@ -420,6 +532,15 @@ fn add_email(
     if emails.find_in_line(file, text) {
         let id = id(&[b"email", file.as_bytes(), text.trim_ascii()]);
         report.findings.push(email(emails, commit, place, id));
+    }
+}
+
+fn add_message_emails(emails: &Listed, commit: &str, place: &str, text: &str, report: &mut Report) {
+    for (number, line) in (1..).zip(text.lines()) {
+        if emails.find_in_message(line) {
+            let place = format!("{place}, line {number}");
+            add_email(emails, commit, &place, "", line.as_bytes(), report);
+        }
     }
 }
 
@@ -701,6 +822,45 @@ pub fn text(text: &str, policy: &Policy, personal: &Personal) -> Result<Report> 
         add_path(&paths, "", &place, "", line.as_bytes(), &mut report);
     }
     Ok(report)
+}
+
+/// Adds the secrets in loose text to its report.
+pub fn text_secrets(top: &Path, text: &str, report: &mut Report) {
+    match secrets::in_texts(top, &[text], secrets::SHORT) {
+        Ok(leaks) => {
+            report.checked.push("secrets");
+            let mut seen = HashSet::new();
+            for (_, leak) in leaks {
+                let place = format!("line {}", leak.start_line);
+                let finding = message_secret(&leak, "", place, text);
+                if seen.insert(finding.id.clone()) {
+                    report.findings.push(finding);
+                }
+            }
+        }
+        Err(why) => report.unchecked.push(format!("secrets ({why})")),
+    }
+}
+
+/// Adds your personal emails in a message about to be committed, by the same rule as for a push.
+/// `is_note` tells which lines Git will leave out.
+pub fn text_emails(
+    text: &str,
+    personal: &Personal,
+    is_note: impl Fn(&str) -> bool,
+    report: &mut Report,
+) -> Result<()> {
+    if looks_for_email(personal) {
+        report.checked.push("email");
+    }
+    let emails = Listed::new(personal)?;
+    for (number, line) in (1..).zip(text.lines()) {
+        if emails.find_in_message(line) && !is_note(line) {
+            let place = format!("line {number}");
+            add_email(&emails, "", &place, "", line.as_bytes(), report);
+        }
+    }
+    Ok(())
 }
 
 /// Checks file content without AI credit, matching `Scan::lines` on a normal push.

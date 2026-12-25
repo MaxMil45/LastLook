@@ -21,6 +21,8 @@ pub struct Word {
     pub dynamic_from: Option<usize>,
     /// True if any part of the word was quoted or escaped.
     pub quoted: bool,
+    /// True if an unexpanded part may turn into several arguments, or start a new one.
+    pub splits: bool,
 }
 
 impl Word {
@@ -29,6 +31,7 @@ impl Word {
             text: String::new(),
             dynamic_from: None,
             quoted: false,
+            splits: false,
         }
     }
 
@@ -38,6 +41,16 @@ impl Word {
 
     pub fn is_dynamic_at_or_before(&self, offset: usize) -> bool {
         self.dynamic_from.is_some_and(|at| at <= offset)
+    }
+
+    /// True when the unknown part can only be the rest of one ordinary argument. The argument
+    /// starts with known text, so it cannot become an option such as `--body=...`.
+    pub fn stays_one_argument(&self) -> bool {
+        self.dynamic_from.is_some_and(|at| at > 0)
+            && !self.splits
+            && self
+                .text
+                .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '/')
     }
 
     pub fn mark_dynamic_at(&mut self, offset: usize) {
@@ -501,9 +514,11 @@ fn read_bash_word(src: &str, start: usize, nested: &mut Vec<String>) -> (Word, u
             }
             b'$' => {
                 i = read_bash_dollar(src, i, &mut word, false, nested);
+                word.splits |= word.is_dynamic();
             }
             b'`' => {
                 word.mark_dynamic();
+                word.splits = true;
                 let end = skip_backtick(src, i);
                 if end > i + 1 {
                     let inner_end = if bytes[end - 1] == b'`' { end - 1 } else { end };
@@ -547,7 +562,11 @@ fn read_bash_double_quoted(
                 }
             }
             b'$' => {
+                let start = i;
                 i = read_bash_dollar(src, i, word, true, nested);
+                // `"$@"` and `"${list[@]}"` are several arguments even inside quotes.
+                let part = &src[start..i];
+                word.splits |= part == "$@" || (part.starts_with("${") && part.contains('@'));
             }
             b'`' => {
                 word.mark_dynamic();
@@ -1205,6 +1224,9 @@ fn read_ps_word(src: &str, start: usize, nested: &mut Vec<String>) -> (Word, usi
     let len = bytes.len();
     let mut i = start;
     let mut word = Word::new();
+    // `"a"$b` is two arguments, and `a,$b` is a list. A bare `$b` may hold a list.
+    let starts_quoted = matches!(bytes[start], b'\'' | b'"');
+    let mut is_list = false;
 
     while i < len {
         let b = bytes[i];
@@ -1233,7 +1255,9 @@ fn read_ps_word(src: &str, start: usize, nested: &mut Vec<String>) -> (Word, usi
             }
             b'"' => {
                 word.quoted = true;
+                let is_first = i == start;
                 i = read_ps_double_quoted(src, i + 1, &mut word, nested);
+                word.splits |= starts_quoted && !is_first && word.is_dynamic();
             }
             b'`' => {
                 if let Some(next_i) = skip_ps_line_continuation(bytes, i) {
@@ -1243,10 +1267,13 @@ fn read_ps_word(src: &str, start: usize, nested: &mut Vec<String>) -> (Word, usi
                 i = read_ps_backtick(src, i + 1, &mut word.text);
             }
             b'$' => {
+                let is_first = i == start;
                 i = read_ps_dollar(src, i, &mut word, nested);
+                word.splits |= (starts_quoted || is_first) && word.is_dynamic();
             }
             b'@' if i + 1 < len && bytes[i + 1] == b'(' => {
                 word.mark_dynamic();
+                word.splits = true;
                 let end = skip_balanced_parens(src, i + 1, b'`');
                 let inner_end = if end > i + 2 && bytes[end - 1] == b')' {
                     end - 1
@@ -1271,6 +1298,7 @@ fn read_ps_word(src: &str, start: usize, nested: &mut Vec<String>) -> (Word, usi
                 }
                 if j >= len || is_ps_meta(bytes[j]) {
                     word.mark_dynamic();
+                    word.splits = true;
                     word.text.push_str(&src[i..j]);
                     i = j;
                 } else {
@@ -1280,11 +1308,13 @@ fn read_ps_word(src: &str, start: usize, nested: &mut Vec<String>) -> (Word, usi
             }
             _ => {
                 let ch = src[i..].chars().next().unwrap();
+                is_list |= ch == ',';
                 word.text.push(ch);
                 i += ch.len_utf8();
             }
         }
     }
+    word.splits |= is_list && word.is_dynamic();
     (word, i)
 }
 

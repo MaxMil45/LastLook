@@ -3,7 +3,7 @@
 use crate::{
     config::{self, Personal},
     git::{Range, Repo},
-    report::{self, Wording},
+    report::{self, Fix, Wording},
     scan::{Kind, Scan},
     secrets,
 };
@@ -227,7 +227,7 @@ fn one(name: &str, personal: &Personal, only_secrets: bool, list: bool) -> Resul
         &Wording {
             stopped: "FOUND",
             subject: report::commits(report.commits, "published "),
-            can_amend: false,
+            fix: Fix::Published,
             list: (!list).then_some("lastlook github --list account/repo"),
         },
     );
@@ -236,8 +236,9 @@ fn one(name: &str, personal: &Personal, only_secrets: bool, list: bool) -> Resul
     let secrets = report.findings.iter().filter(|f| f.kind == Kind::Secret);
     look.secrets = secrets
         .map(|f| {
-            let commit = f.commit.get(..8).unwrap_or_default();
-            report::clean(&format!("commit {commit}  {}", f.place))
+            // A tag has a place, but no commit.
+            let commit = f.commit.get(..8).map(|c| format!("commit {c}  "));
+            report::clean(&(commit.unwrap_or_default() + &f.place))
         })
         .collect();
     if !report.checked.contains(&"secrets") {

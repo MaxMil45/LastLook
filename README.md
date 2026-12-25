@@ -36,14 +36,18 @@ It runs by itself each time you `git push`. Your files are never sent anywhere.
 | **File paths** | Home folder paths with **your real username**. Examples such as `C:\Users\alex` are ignored | Stops the push |
 | **File names** | Files and folders with your real username in their name. Usernames of three letters or fewer, and common ones such as `admin`, are left out here | Warns |
 | **Private files** | Files that are rarely meant to be shared: `.env` (not `.env.example`), private keys such as `id_rsa`, and the personal settings, sign-ins and chats that AI assistants save. `CLAUDE.md` and `AGENTS.md` are fine | Warns |
-| **Email** | Commits that use an address you listed as personal, and files with that address inside. Licences, author lists, package details and lock files may contain it | Warns |
+| **Email** | Commits that use an address you listed as personal, and files, commit messages and tag messages with that address inside. Licences, author lists, package details, lock files and your own `Signed-off-by` line may contain it | Warns |
 | **Photos** | The location, in JPEG, PNG, WebP, TIFF and HEIC. Also a saved name or camera serial number | Stops for a location, warns for the rest |
 | **Word, Excel, PowerPoint** | Tracked changes, comments, hidden text, your username in a path, and locations in pictures inside. Also author names, hidden sheets or slides, and speaker notes | Stops for the first group, warns for the second |
 | **PDFs** | Comments, redaction marks that were never applied, your username in a path, and locations in pictures inside. Also author names and attached files | Stops for the first group, warns for the second |
-| **Secrets** | Keys and tokens, found by [gitleaks](https://github.com/gitleaks/gitleaks) if you have it installed | Stops the push |
+| **Secrets** | Keys and tokens in files, commit messages and tag messages, found by [gitleaks](https://github.com/gitleaks/gitleaks) if you have it installed | Stops the push |
 
 It looks at every new commit, so something you added and then deleted is still caught. It also reads
 UTF-16 files, which Windows PowerShell often writes and Git shows only as "Binary files differ".
+
+A commit message is checked when you commit, and again when you push, together with the messages of new
+annotated tags. If gitleaks is missing or takes longer than three seconds, the commit goes ahead quietly and
+the push says what was not checked.
 
 ## Install
 
@@ -112,8 +116,8 @@ because others may already have a copy.
 | `lastlook check` | Check commits you have not pushed yet |
 | `lastlook check --all` | Check the whole history, including what is already published |
 | `lastlook check --list` | Show every problem, even when there are many of the same kind |
-| `lastlook text pr.md` | Check a pull request description before you post it |
-| `lastlook claude` | Preview turning on Claude Code checks for `gh` commands and GitHub MCP PR/issue/comment/review/gist/file/merge tools (off by default; add `--yes` to enable, `--remove --yes` to turn off) |
+| `lastlook text pr.md` | Check a pull request description before you post it, also for keys and tokens |
+| `lastlook claude` | Preview turning on Claude Code checks for `gh` commands and GitHub MCP PR/issue/comment/review/gist/file/merge tools, and T3 Code's pull request and issue tools (off by default; add `--yes` to enable, `--remove --yes` to turn off) |
 | `lastlook install`, `lastlook uninstall` | Turn it on or off for one project |
 
 ### Updating Claude Code checks
@@ -127,6 +131,12 @@ use `lastlook claude --yes`.
 LastLook checks gist descriptions, filenames and contents (`create_gist`, `update_gist`).
 It also checks single-field issue and pull request title and body edits, edited conversation
 comments, custom issue text fields, pending review submissions and review comments.
+T3 Code's own tools are checked as well: the titles, descriptions, comments, reviews, labels and branch
+names in `pull_request_create`, `pull_request_update`, `pull_request_respond`, `pull_request_review`,
+`comment_on_issue` and `create_issue`. A field LastLook does not know gives a notice.
+Text files attached with `gh release create` or `gh release upload` are checked like files in a push. Other
+files, such as programs, zips and photos, give a notice. `gh` is also found after `if`, `while`, `until`,
+`sudo`, `winpty` and `stdbuf`.
 Credit rules apply to published messages and descriptions, never to file contents.
 Gists use your personal settings without exceptions from the current repository.
 
@@ -166,7 +176,8 @@ With `require`, credits are welcome and you get a reminder when none of the new 
   commands and GitHub MCP PR, issue, comment, review, file-push/delete (`create_or_update_file`,
   `push_files`, `delete_file`) and merge (`merge_pull_request`, `enable_pull_request_auto_merge`)
   tools from Claude Code before they run (it cannot expand shell variables, command substitutions,
-  `xargs` arguments, PowerShell splatting or scripts that call `gh`, and says so when it sees them;
+  `xargs` arguments, PowerShell splatting or scripts that call `gh`, and says so when it sees them,
+  unless the unknown part can only be the end of a name or address, as in `gh api "repos/me/app/pulls/$N"`;
   encoded file contents and content over 10 MB, or hook inputs over 16 MB, are reported as not
   checked). Gist writes and the smaller issue and review edits are covered too. Reading tools stay quiet.
 - It cannot look inside videos, older `.doc` files or files with a password. In a push it searches them

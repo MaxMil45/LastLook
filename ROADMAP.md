@@ -42,7 +42,8 @@ that mattered were hard to pick out.
 Today gitleaks reads only what Git shows as text, so a key in a Word file goes through.
 
 - [ ] Look for secrets in the text of Office files, PDFs and UTF-16 files.
-- [ ] Look for secrets in `lastlook file` and `lastlook text`, not only in commits.
+- [x] Look for secrets in commit messages, tag messages and `lastlook text`.
+- [ ] Look for secrets in `lastlook file`, not only in commits.
 - [ ] Read compressed earlier versions that are still saved inside a PDF.
 
 > [!TIP]

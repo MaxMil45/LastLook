@@ -2191,3 +2191,363 @@ fn github_mcp_gists_and_granular_writes() {
         .contains("\"deny\"")
     );
 }
+
+fn notice(output: &str) -> String {
+    let json: Value = serde_json::from_str(output).unwrap_or_else(|e| panic!("{output:?}: {e}"));
+    assert!(
+        json["hookSpecificOutput"]
+            .get("permissionDecision")
+            .is_none(),
+        "{json}"
+    );
+    json["systemMessage"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn t3_code_tools_that_publish_text_are_checked() {
+    use serde_json::json;
+    let s = Sandbox::own_repo("emails = [\"zofia@home.example\"]\nemail = \"block\"\n");
+    assert!(s.lastlook(&["claude", "--yes"]).0);
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(s.claude_dir.join("settings.json")).unwrap())
+            .unwrap();
+    let matcher = settings["hooks"]["PreToolUse"][0]["matcher"]
+        .as_str()
+        .unwrap();
+    let matcher = regex::Regex::new(matcher).unwrap();
+
+    let path = "see /home/zofia/dev";
+    for (tool, input) in [
+        ("pull_request_create", json!({"title":path,"body":"ok"})),
+        ("pull_request_create", json!({"title":"ok","body":CREDIT})),
+        (
+            "pull_request_create",
+            json!({"title":"ok","body":"ask zofia@home.example"}),
+        ),
+        (
+            "pull_request_create",
+            json!({"title":"ok","body":"ok","labels":["ok",path]}),
+        ),
+        (
+            "pull_request_create",
+            json!({"title":"ok","body":"ok","head":path}),
+        ),
+        ("pull_request_update", json!({"number":1,"title":path})),
+        ("pull_request_update", json!({"number":1,"body":path})),
+        ("pull_request_update", json!({"addLabels":[path]})),
+        (
+            "pull_request_respond",
+            json!({"body":path,"reviewThreadId":"x"}),
+        ),
+        (
+            "pull_request_review",
+            json!({"verdict":"comment","body":path}),
+        ),
+        (
+            "pull_request_review",
+            json!({"verdict":"comment","comments":[
+                {"path":"a.rs","line":1,"body":"ok"},{"path":"a.rs","line":2,"body":path}]}),
+        ),
+        (
+            "comment_on_issue",
+            json!({"url":"https://github.com/zofia/work/issues/1","body":CREDIT}),
+        ),
+        ("create_issue", json!({"title":"ok","labels":[path]})),
+    ] {
+        for server in ["t3-code", "plugin_t3-code_t3-code"] {
+            let name = format!("mcp__{server}__{tool}");
+            assert!(matcher.is_match(&name), "{name}");
+            let (code, out, err) = s.hook_tool(&name, input.clone());
+            assert!(code == 0 && err.is_empty(), "{err}");
+            assert!(out.contains("\"deny\""), "{name} {input}: {out}");
+            assert!(!out.contains("/home/zofia"), "{out}");
+        }
+    }
+
+    // Someone else's repo only gets a warning about credit.
+    for (tool, input) in [
+        (
+            "pull_request_respond",
+            json!({"repository":"other/repo","body":CREDIT}),
+        ),
+        (
+            "comment_on_issue",
+            json!({"url":"https://github.com/other/repo/issues/1","body":CREDIT}),
+        ),
+    ] {
+        let (_, out, _) = s.hook_tool(&format!("mcp__t3-code__{tool}"), input);
+        assert!(notice(&out).contains("Claude is credited"), "{out}");
+    }
+}
+
+#[test]
+fn t3_code_tools_stay_quiet_or_say_what_was_not_read() {
+    use serde_json::json;
+    let s = Sandbox::own_repo("");
+    for (tool, input) in [
+        (
+            "pull_request_create",
+            json!({"title":"Fix","body":"Fixes a bug","base":"main","head":"fix","draft":true,
+                "private":false,"stack":false,"labels":["bug"],"environmentId":"x"}),
+        ),
+        (
+            "pull_request_update",
+            json!({"number":1,"repository":"zofia/work","ready":true,"state":"open","body":null,
+                "addLabels":["a"],"removeLabels":["b"],"requestReviewers":["sam"]}),
+        ),
+        (
+            "pull_request_respond",
+            json!({"reviewThreadId":"x","resolved":true}),
+        ),
+        (
+            "pull_request_review",
+            json!({"verdict":"approve","expectedHeadSha":"abc","comments":[
+                {"path":"a.rs","line":3,"startLine":1,"side":"old","body":"Good"}]}),
+        ),
+        (
+            "comment_on_issue",
+            json!({"key":"AB-1","projectId":"x","audience":"internal","body":"Done"}),
+        ),
+        // Nothing in these can hold text of yours.
+        ("pull_request_merge", json!({"expectedHeadSha":"abc"})),
+        ("pull_request_read", json!({"body":CREDIT})),
+    ] {
+        let (code, out, err) = s.hook_tool(&format!("mcp__t3-code__{tool}"), input);
+        assert!(code == 0 && err.is_empty(), "{err}");
+        assert!(clean_publish(&out), "{tool}: {out}");
+    }
+
+    for (tool, input, expected) in [
+        (
+            "pull_request_create",
+            json!({"title":"ok","body":{"text":"x"}}),
+            "body was not text",
+        ),
+        (
+            "pull_request_create",
+            json!({"title":"ok"}),
+            "no readable body",
+        ),
+        (
+            "pull_request_create",
+            json!({"title":"ok","body":"ok","summary":"new"}),
+            "unknown field summary",
+        ),
+        (
+            "pull_request_create",
+            json!({"title":"ok","body":"ok","labels":"bug"}),
+            "labels was not a list",
+        ),
+        (
+            "pull_request_create",
+            json!({"title":"ok","body":"ok","labels":[{"name":"x"}]}),
+            "labels[1] was not text",
+        ),
+        (
+            "pull_request_review",
+            json!({"verdict":"comment","comments":["x"]}),
+            "comments[1] was not an object",
+        ),
+        (
+            "pull_request_review",
+            json!({"verdict":"comment","comments":[{"path":"a","line":1,"body":"ok","suggestion":"x"}]}),
+            "unknown field comments[1].suggestion",
+        ),
+        ("comment_on_issue", json!("text"), "no readable fields"),
+        ("comment_on_issue", json!({"key":"A-1"}), "no readable body"),
+    ] {
+        let (code, out, _) = s.hook_tool(&format!("mcp__t3-code__{tool}"), input);
+        assert_eq!(code, 0);
+        let text = notice(&out);
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    // The name of an unknown field is only shown when it is an ordinary name.
+    let (_, out, _) = s.hook_tool(
+        "mcp__t3-code__pull_request_update",
+        json!({"/home/zofia/dev":"x"}),
+    );
+    assert!(notice(&out).contains("unknown field"), "{out}");
+    assert!(!out.contains("zofia"), "{out}");
+}
+
+#[test]
+fn variables_that_cannot_add_options_or_text_are_quiet() {
+    let s = Sandbox::own_repo("");
+    for (tool, command) in [
+        ("Bash", r#"gh api "repos/zofia/work/actions/jobs/$J/logs""#),
+        ("Bash", r#"gh api "repos/zofia/work/pulls/${N}/files""#),
+        (
+            "Bash",
+            r#"gh api repos/zofia/work/commits/"$(git rev-parse HEAD)""#,
+        ),
+        ("Bash", r#"gh api "repos/zofia/work/pulls/$N" --jq "$Q""#),
+        (
+            "Bash",
+            r#"gh api -X DELETE "repos/zofia/work/git/refs/heads/$B""#,
+        ),
+        (
+            "Bash",
+            r#"gh pr merge "https://github.com/zofia/work/pull/$N" --squash"#,
+        ),
+        (
+            "Bash",
+            r#"gh pr comment "https://github.com/zofia/work/pull/$N" --body ok"#,
+        ),
+        ("Bash", r#"gh release edit "v$VERSION" --notes ok"#),
+        (
+            "PowerShell",
+            r#"gh api "repos/zofia/work/actions/jobs/$j/logs""#,
+        ),
+        ("PowerShell", "gh api repos/zofia/work/actions/jobs/$j/logs"),
+        (
+            "PowerShell",
+            "gh pr merge https://github.com/zofia/work/pull/$n --squash",
+        ),
+    ] {
+        s.allowed_silent(tool, command);
+    }
+}
+
+#[test]
+fn variables_that_could_add_options_or_text_keep_the_notice() {
+    let s = Sandbox::own_repo("");
+    for (tool, command) in [
+        // Without quotes, Bash splits the value into several arguments.
+        ("Bash", "gh pr merge $N --squash"),
+        (
+            "Bash",
+            "gh pr merge https://github.com/zofia/work/pull/$N --squash",
+        ),
+        ("Bash", "gh api repos/zofia/work/actions/jobs/$J/logs"),
+        ("Bash", r#"gh api "repos/zofia/work/pulls/$N"$MORE"#),
+        // The whole argument could be `--body=...`.
+        ("Bash", r#"gh pr merge "$N" --squash"#),
+        ("Bash", r#"gh pr merge -"$FLAGS" 5"#),
+        // These become several arguments even inside quotes.
+        ("Bash", r#"gh api "repos/zofia/work/$@""#),
+        ("Bash", r#"gh api "repos/zofia/work/${parts[@]}""#),
+        // Something is sent, and an address can carry text.
+        (
+            "Bash",
+            r#"gh api -X POST "repos/zofia/work/issues/5/labels?name=$L""#,
+        ),
+        ("Bash", r#"gh api -X "$METHOD" "repos/zofia/work/pulls/$N""#),
+        ("Bash", r#"gh api "repos/zofia/work/pulls/$N" $EXTRA"#),
+        (
+            "Bash",
+            r#"gh pr comment "https://github.com/zofia/work/pull/$N" --body "$TEXT""#,
+        ),
+        ("PowerShell", "gh pr merge $n --squash"),
+        // A comma makes a list, and text after a closed quote is a new argument.
+        ("PowerShell", "gh pr merge 5,$n --squash"),
+        ("PowerShell", r#"gh api "repos/zofia/work"$n"#),
+        ("PowerShell", r#"gh api "repos/zofia/work/pulls/$n" @more"#),
+    ] {
+        let (user, _) = s.allowed_notice(tool, command);
+        assert!(user.contains("not check"), "{command}: {user}");
+    }
+}
+
+#[test]
+fn gh_after_shell_words_and_wrappers_is_checked() {
+    let s = Sandbox::own_repo("");
+    let publish = r#"gh pr comment 1 --body "/home/zofia/dev""#;
+    for before in [
+        "if",
+        "if !",
+        "while",
+        "until",
+        "sudo",
+        "sudo -E",
+        "sudo -u zofia",
+        "sudo -nu zofia",
+        "sudo -uzofia",
+        "sudo --user zofia --",
+        "sudo --user=zofia GH_DEBUG=1",
+        r#"sudo -u "$WHO""#,
+        "/usr/bin/sudo env GH_DEBUG=1",
+        "winpty",
+        "winpty.exe -Xallow-non-tty --",
+        "stdbuf -oL -eL",
+        "stdbuf -o L",
+        "stdbuf --output=L",
+        "stdbuf --output L",
+        "if sudo stdbuf -o0",
+    ] {
+        s.deny_reason("Bash", &format!("{before} {publish}"));
+        s.allowed_silent("Bash", &format!("{before} gh pr view 5"));
+    }
+    s.deny_reason("Bash", &format!("if true; then sudo {publish}; fi"));
+    s.deny_reason("Bash", &format!("until {publish}; do sleep 1; done"));
+    s.deny_reason(
+        "Bash",
+        "sudo bash -c 'gh pr comment 1 --body /home/zofia/dev'",
+    );
+    for before in ["sudo", "winpty", "stdbuf -oL"] {
+        s.deny_reason("PowerShell", &format!("{before} {publish}"));
+    }
+    s.allowed_silent("Bash", "sudo apt install gh");
+    s.allowed_silent("Bash", "sudo -u gh ls");
+}
+
+#[test]
+fn files_attached_to_a_release_are_checked() {
+    let s = Sandbox::own_repo("");
+    s.write("bad.md", "Built in /home/zofia/dev\n");
+    s.write("good.md", "All good\n");
+    s.write(
+        "credit.md",
+        "Co-Authored-By: Claude <noreply@anthropic.com>\n",
+    );
+    s.write("app.bin", [0, 1, 2, 3]);
+    s.write("zofia-notes.md", "All good\n");
+
+    for command in [
+        "gh release create v1 bad.md --notes ok",
+        "gh release create v1 --notes ok good.md bad.md",
+        "gh release create --notes ok --notes-start-tag v0 v1 bad.md",
+        "gh release new v1 -n ok -- bad.md",
+        "gh release upload v1 bad.md",
+        "gh release upload v1 --clobber ./bad.md",
+        "gh release upload -R zofia/work v1 bad.md",
+        "gh release upload v1 'bad.md#The notes'",
+        "gh release upload v1 'good.md#From /home/zofia/dev'",
+        r#"gh release upload "v$VERSION" bad.md"#,
+        "echo /home/zofia/dev > new.md && gh release upload v1 new.md",
+    ] {
+        let reason = s.deny_reason("Bash", command);
+        assert!(!reason.contains("/home/zofia"), "{command}: {reason}");
+    }
+    // A backslash only separates folders on Windows.
+    if cfg!(windows) {
+        s.deny_reason("PowerShell", r"gh release upload v1 .\bad.md");
+    }
+
+    for command in [
+        "gh release create v1 good.md --notes ok",
+        "gh release create v1 good.md 'good.md#Notes' --generate-notes",
+        "gh release upload v1 good.md --clobber",
+        "gh release upload v1 credit.md",
+        "gh release edit v1 --notes ok",
+        "gh release download v1 bad.md",
+    ] {
+        s.allowed_silent("Bash", command);
+    }
+
+    for (command, expected) in [
+        ("gh release upload v1 app.bin", "app.bin is not plain text"),
+        (
+            "gh release upload v1 missing.md",
+            "missing.md could not be read",
+        ),
+        ("gh release upload v1 dist/*.md", "dist/*.md"),
+        (r#"gh release upload v1 "dist/$NAME""#, "release file"),
+        (r#"gh release create v1 "$FILE" --notes ok"#, "release file"),
+        ("gh release upload $TAG good.md", "variable"),
+        ("gh release upload v1 good.md $MORE", "release file"),
+        ("gh release upload v1 zofia-notes.md", "username"),
+    ] {
+        let (user, _) = s.allowed_notice("Bash", command);
+        assert!(user.contains(expected), "{command}: {user}");
+    }
+}

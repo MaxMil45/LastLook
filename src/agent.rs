@@ -78,7 +78,27 @@ pub(crate) const GITHUB_MCP_TOOLS: &[&str] = &[
     "update_pull_request_body",
     "submit_pending_pull_request_review",
     "add_pull_request_review_comment",
+    // T3 Code. Its merge tool has no field for text.
+    "pull_request_create",
+    "pull_request_update",
+    "pull_request_respond",
+    "pull_request_review",
+    "comment_on_issue",
 ];
+
+/// T3 Code names its server `t3-code`, and Claude Code adds more to that for a plugin. Only
+/// `create_issue` has the same name on GitHub's own server.
+fn is_t3_tool(server: &str, tool: &str) -> bool {
+    match tool {
+        "create_issue" => server.to_ascii_lowercase().contains("t3"),
+        "pull_request_create"
+        | "pull_request_update"
+        | "pull_request_respond"
+        | "pull_request_review"
+        | "comment_on_issue" => true,
+        _ => false,
+    }
+}
 
 fn split_mcp_tool(tool_name: &str) -> Option<(&str, &str)> {
     let rest = tool_name.strip_prefix("mcp__")?;
@@ -248,6 +268,10 @@ fn check_raw(raw: &[u8]) -> Option<String> {
         .unwrap_or_else(|| PathBuf::from("."));
 
     if let Some((server, tool)) = split_mcp_tool(&input.tool_name) {
+        if is_t3_tool(server, tool) {
+            let target = extract_t3_target(tool, &input.tool_input, &base_cwd)?;
+            return evaluate_targets(vec![target], "T3 Code tool call");
+        }
         let target = extract_mcp_target(server, tool, &input.tool_input, &base_cwd)?;
         return evaluate_targets(vec![target], "GitHub MCP tool call");
     }
@@ -572,6 +596,116 @@ fn extract_mcp_target(
     }
 }
 
+/// Reads every field of a T3 Code tool that can publish text. A field it does not know gives a
+/// notice, so that a newer T3 Code cannot publish something unseen.
+fn extract_t3_target(tool: &str, input: &Value, base_cwd: &Path) -> Option<GhTarget> {
+    let mut target = GhTarget {
+        is_gist: false,
+        cwd: Some(clean_path(base_cwd)),
+        repo: None,
+        texts: Vec::new(),
+        file_paths: Vec::new(),
+        unchecked: Vec::new(),
+    };
+    let Some(map) = input.as_object() else {
+        target
+            .unchecked
+            .push(format!("{tool} had no readable fields"));
+        return Some(target);
+    };
+    let text = |field: &str| map.get(field).and_then(Value::as_str);
+    target.repo = match text("repository") {
+        Some(repo) if !repo.is_empty() => Some(repo.to_string()),
+        _ => text("url").and_then(github_repo_of),
+    };
+
+    let needs = |field: &str| match (tool, field) {
+        ("pull_request_create" | "create_issue", "title") => Some("title"),
+        ("pull_request_create" | "comment_on_issue", "body") => Some("body"),
+        _ => None,
+    };
+    for field in ["title", "body", "head", "base"] {
+        check_mcp_text_field(map, field, needs(field), tool, &mut target);
+    }
+    for (field, value) in map {
+        match field.as_str() {
+            "title" | "body" | "head" | "base" => {}
+            "labels" | "addLabels" | "removeLabels" => {
+                for (label, item) in t3_list(field, value, &mut target) {
+                    match item.as_str() {
+                        Some(text) => target.texts.push(TextItem::plain(label, text.into())),
+                        None => target.unchecked.push(format!("{label} was not text")),
+                    }
+                }
+            }
+            "comments" => {
+                for (label, item) in t3_list(field, value, &mut target) {
+                    let Some(comment) = item.as_object() else {
+                        target.unchecked.push(format!("{label} was not an object"));
+                        continue;
+                    };
+                    for (key, value) in comment {
+                        let label = format!("{label}.{key}");
+                        match (key.as_str(), value) {
+                            ("body", Value::String(text)) => {
+                                target.texts.push(TextItem::plain(label, text.clone()));
+                            }
+                            ("body", _) => target.unchecked.push(format!("{label} was not text")),
+                            ("path" | "line" | "startLine" | "side", _) => {}
+                            _ => note_unknown_field(&label, value, &mut target),
+                        }
+                    }
+                }
+            }
+            // These choose what to act on, or how.
+            "repository" | "number" | "environmentId" | "requestReviewers" | "assignees"
+            | "state" | "verdict" | "expectedHeadSha" | "reviewThreadId" | "url" | "key"
+            | "projectId" | "audience" | "scope" => {}
+            _ => note_unknown_field(field, value, &mut target),
+        }
+    }
+    (!target.texts.is_empty() || !target.unchecked.is_empty()).then_some(target)
+}
+
+fn t3_list<'a>(field: &str, value: &'a Value, target: &mut GhTarget) -> Vec<(String, &'a Value)> {
+    match value {
+        Value::Array(items) => (1..)
+            .zip(items)
+            .map(|(number, item)| (format!("{field}[{number}]"), item))
+            .collect(),
+        Value::Null => vec![],
+        _ => {
+            target.unchecked.push(format!("{field} was not a list"));
+            vec![]
+        }
+    }
+}
+
+/// A switch or a number cannot hold text. The name is only repeated when it is an ordinary name.
+fn note_unknown_field(name: &str, value: &Value, target: &mut GhTarget) {
+    if matches!(value, Value::Null | Value::Bool(_) | Value::Number(_)) {
+        return;
+    }
+    let ordinary = name.len() <= 40
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'[' | b']' | b'.'));
+    target.unchecked.push(if ordinary {
+        format!("unknown field {name}")
+    } else {
+        "unknown field".into()
+    });
+}
+
+/// `owner/repo` from the address of an issue on GitHub.
+fn github_repo_of(url: &str) -> Option<String> {
+    let mut parts = url.strip_prefix("https://github.com/")?.split('/');
+    match (parts.next()?, parts.next()?) {
+        (owner, repo) if !owner.is_empty() && !repo.is_empty() => Some(format!("{owner}/{repo}")),
+        _ => None,
+    }
+}
+
 fn check_mcp_text_field(
     map: &serde_json::Map<String, Value>,
     field: &str,
@@ -885,7 +1019,7 @@ impl SecretBatch {
         };
         let mut exceptions = None;
         let mut seen = std::collections::HashSet::new();
-        for mut leak in secrets::stdin(top, self.input.as_bytes())? {
+        for mut leak in secrets::stdin(top, self.input.as_bytes(), secrets::SHORT)? {
             let end = self
                 .items
                 .partition_point(|(start, _, _)| *start <= leak.start_line);
@@ -1159,8 +1293,10 @@ enum GhAction {
     Merge,
     /// `pr close/reopen`, `issue close/reopen`
     CommentFlag,
-    /// `release create/new/edit`
+    /// `release edit`
     Release,
+    /// `release create/new/upload`, which also attach files
+    ReleaseFiles,
     /// `gist create/new`
     GistCreate,
     /// `gist edit`
@@ -1179,7 +1315,7 @@ impl GhAction {
             GhAction::BodyOnly => &['a', 'c', 'r', 'e', 'w'],
             GhAction::Merge => &['d', 'm', 'r', 's'],
             GhAction::CommentFlag => &['d'],
-            GhAction::Release => &['d', 'p'],
+            GhAction::Release | GhAction::ReleaseFiles => &['d', 'p'],
             GhAction::GistCreate => &['p', 'w'],
             GhAction::GistEdit => &[],
             GhAction::RepoDesc => &['c'],
@@ -1540,6 +1676,7 @@ fn record_bash_file_transfer(state: &mut WalkState, prog: &str, args: &[Word]) {
                     .dynamic_from
                     .map(|at| at.saturating_sub("--target-directory=".len())),
                 quoted: w.quoted,
+                splits: w.splits,
             });
             i += 1;
             continue;
@@ -2169,10 +2306,67 @@ fn update_cwd(shell: Shell, words: &[Word], cwd: &mut Option<PathBuf>) -> bool {
 
 /// Skips shell keywords, assignments, negation, and command wrappers (`timeout`, `env`, etc.)
 /// to find the index of the actual command word.
+/// Steps over `sudo`, `winpty` or `stdbuf` and its own options, to the command that it runs.
+fn skip_wrapper(words: &[Word], at: usize) -> Option<usize> {
+    let word = &words[at];
+    if word.is_dynamic() {
+        return None;
+    }
+    let base = word.text.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+    // The options whose value can be the next word.
+    let (shorts, longs): (&str, &[&str]) = match base.strip_suffix(".exe").unwrap_or(&base) {
+        "sudo" => (
+            "CDghpRrTtUu",
+            &[
+                "--chdir",
+                "--chroot",
+                "--close-from",
+                "--command-timeout",
+                "--group",
+                "--host",
+                "--other-user",
+                "--prompt",
+                "--role",
+                "--type",
+                "--user",
+            ],
+        ),
+        "stdbuf" => ("ioe", &["--input", "--output", "--error"]),
+        "winpty" => ("", &[]),
+        _ => return None,
+    };
+    let mut i = at + 1;
+    while let Some(option) = words.get(i) {
+        let text = option.text.as_str();
+        if option.is_dynamic_at_or_before(0) || !text.starts_with('-') {
+            break;
+        }
+        i += 1;
+        if text == "--" {
+            break;
+        }
+        let takes_next = if text.starts_with("--") {
+            longs.contains(&text)
+        } else {
+            // In `-nu root` the value follows. In `-uroot` it is already there.
+            !option.is_dynamic()
+                && text[1..].find(|c| shorts.contains(c)).map(|p| p + 2) == Some(text.len())
+        };
+        if takes_next {
+            i += 1;
+        }
+    }
+    Some(i)
+}
+
 fn skip_command_prefixes(shell: Shell, words: &[Word]) -> Option<usize> {
     let mut i = 0;
     while i < words.len() {
         let w = &words[i];
+        if let Some(next) = skip_wrapper(words, i) {
+            i = next;
+            continue;
+        }
         match shell {
             Shell::Bash => {
                 if !w.is_dynamic() && is_env_assignment(&w.text) {
@@ -2193,7 +2387,16 @@ fn skip_command_prefixes(shell: Shell, words: &[Word]) -> Option<usize> {
                 }
                 if matches!(
                     w.text.as_str(),
-                    "then" | "do" | "else" | "elif" | "!" | "coproc" | "nohup" | "builtin"
+                    "if" | "while"
+                        | "until"
+                        | "then"
+                        | "do"
+                        | "else"
+                        | "elif"
+                        | "!"
+                        | "coproc"
+                        | "nohup"
+                        | "builtin"
                 ) {
                     i += 1;
                     continue;
@@ -2592,7 +2795,8 @@ fn inspect_gh_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
             ("pr", "comment" | "review") | ("issue", "comment") => GhAction::BodyOnly,
             ("pr", "merge") => GhAction::Merge,
             ("pr" | "issue", "close" | "reopen") => GhAction::CommentFlag,
-            ("release", "create" | "new" | "edit") => GhAction::Release,
+            ("release", "create" | "new" | "upload") => GhAction::ReleaseFiles,
+            ("release", "edit") => GhAction::Release,
             ("gist", "create" | "new") => GhAction::GistCreate,
             ("gist", "edit") => GhAction::GistEdit,
             ("repo", "create" | "new" | "edit") => GhAction::RepoDesc,
@@ -2617,6 +2821,7 @@ fn inspect_gh_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
         | GhAction::Merge
         | GhAction::CommentFlag
         | GhAction::Release
+        | GhAction::ReleaseFiles
         | GhAction::RepoDesc => {
             extract_standard_flags(action, &remaining, cmd.stdin.as_ref(), state, &mut target);
         }
@@ -2941,9 +3146,12 @@ fn extract_standard_flags(
     target: &mut GhTarget,
 ) {
     let bools = action.bool_short_flags();
+    // The tag, then the files.
+    let mut release: Vec<&Word> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         if !args[i].is_dynamic() && args[i].text == "--" {
+            release.extend(&args[i + 1..]);
             break;
         }
         if let Some((_, val)) = take_flag_value(args, &mut i, &["--repo"], Some('R'), bools) {
@@ -3068,7 +3276,7 @@ fn extract_standard_flags(
                     continue;
                 }
             }
-            GhAction::Release => {
+            GhAction::Release | GhAction::ReleaseFiles => {
                 if let Some((flag, val)) =
                     take_flag_value(args, &mut i, &["--title"], Some('t'), bools)
                 {
@@ -3092,7 +3300,10 @@ fn extract_standard_flags(
                     args,
                     &mut i,
                     bools,
-                    &[(&["--target", "--discussion-category"], None)],
+                    &[(
+                        &["--target", "--discussion-category", "--notes-start-tag"],
+                        None,
+                    )],
                 ) {
                     continue;
                 }
@@ -3128,13 +3339,63 @@ fn extract_standard_flags(
             GhAction::GistCreate | GhAction::GistEdit | GhAction::Api => unreachable!(),
         }
 
-        if args[i].is_dynamic() {
+        let is_option = !args[i].is_dynamic_at_or_before(0) && args[i].text.starts_with('-');
+        if matches!(action, GhAction::ReleaseFiles) && !is_option {
+            release.push(&args[i]);
+            // The files are read below.
+            if release.len() > 1 {
+                i += 1;
+                continue;
+            }
+        }
+        if args[i].is_dynamic() && !args[i].stays_one_argument() {
             target.unchecked.push(
                 "an argument uses a shell variable, splat or command substitution, which LastLook does not expand"
                     .into(),
             );
         }
         i += 1;
+    }
+    if matches!(action, GhAction::ReleaseFiles) {
+        for file in release.into_iter().skip(1) {
+            check_release_file(file, state, target);
+        }
+    }
+}
+
+/// Reads one `path` or `path#label` that `gh release` attaches. The label is shown on the page.
+fn check_release_file(word: &Word, state: &WalkState, target: &mut GhTarget) {
+    if word.is_dynamic() {
+        target.unchecked.push(
+            "a release file argument uses shell expansion, which LastLook does not evaluate".into(),
+        );
+        return;
+    }
+    let (path, label) = match word.text.split_once('#') {
+        Some((path, label)) if !path.is_empty() => (path, label),
+        _ => (word.text.as_str(), ""),
+    };
+    if !label.is_empty() {
+        target
+            .texts
+            .push(TextItem::plain("release file label".into(), label.into()));
+    }
+    // gh also expands a quoted pattern itself.
+    let is_there =
+        || resolve_path(state.shell, path, state.cwd.as_deref()).is_some_and(|full| full.is_file());
+    if path.contains(['*', '?', '[']) && !is_there() {
+        target
+            .unchecked
+            .push(format!("release file pattern {path} was not expanded"));
+        return;
+    }
+    if let Some(name) = path.rsplit(['/', '\\']).next() {
+        target.file_paths.push(name.into());
+    }
+    let before = target.texts.len();
+    read_and_push_file("release file", path, state, false, target);
+    for text in &mut target.texts[before..] {
+        text.is_file = true;
     }
 }
 
@@ -3269,8 +3530,10 @@ fn extract_api(
 ) -> bool {
     let bools = GhAction::Api.bool_short_flags();
     let mut method: Option<String> = None;
+    let mut method_is_dynamic = false;
     let mut has_input = false;
     let mut has_dynamic_arg = false;
+    let mut has_dynamic_address = false;
     let mut fields: Vec<(String, bool, Option<FlagValue<'_>>)> = Vec::new();
     let mut input_files: Vec<(String, Option<FlagValue<'_>>)> = Vec::new();
 
@@ -3280,10 +3543,9 @@ fn extract_api(
             break;
         }
         if let Some((_, val)) = take_flag_value(args, &mut i, &["--method"], Some('X'), bools) {
-            if let Some(v) = val
-                && !v.dynamic
-            {
-                method = Some(v.text.to_string());
+            if let Some(v) = val {
+                method_is_dynamic = v.dynamic;
+                method = (!v.dynamic).then(|| v.text.to_string());
             }
             continue;
         }
@@ -3301,7 +3563,27 @@ fn extract_api(
             input_files.push((flag, val));
             continue;
         }
-        if args[i].is_dynamic() {
+        // These only choose how the request is made or how the answer is shown.
+        let from = i;
+        if skip_non_text_flag(
+            state.shell,
+            args,
+            &mut i,
+            bools,
+            &[
+                (&["--jq"], Some('q')),
+                (&["--template"], Some('t')),
+                (&["--header"], Some('H')),
+                (&["--preview"], Some('p')),
+                (&["--hostname", "--cache"], None),
+            ],
+        ) {
+            has_dynamic_arg |= args[from..i].iter().any(|w| w.splits);
+            continue;
+        }
+        if args[i].stays_one_argument() {
+            has_dynamic_address = true;
+        } else if args[i].is_dynamic() {
             has_dynamic_arg = true;
         } else if target.repo.is_none()
             && !args[i].text.starts_with('-')
@@ -3320,7 +3602,12 @@ fn extract_api(
     }
 
     if !has_input && fields.is_empty() {
-        if has_dynamic_arg
+        // Without a body, an address can only carry text in a request that changes something.
+        let changes = method_is_dynamic
+            || method
+                .as_deref()
+                .is_some_and(|m| !m.eq_ignore_ascii_case("DELETE"));
+        if (has_dynamic_arg || (has_dynamic_address && changes))
             && !method
                 .as_deref()
                 .is_some_and(|m| m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD"))
