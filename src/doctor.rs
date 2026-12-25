@@ -76,13 +76,13 @@ pub fn run(folders: &[PathBuf]) -> Result<bool> {
                     "Claude Code hook has an older {} than this version installs",
                     claude::describe_outdated(matcher, args)
                 ),
-                "Run: lastlook claude --remove --yes, then: lastlook claude --yes",
+                "Run: lastlook claude --update --yes",
             );
         }
         claude::Status::Broken => {
             visit.optional(
                 "Claude Code hook points to LastLook where it no longer is",
-                "Run: lastlook claude --remove --yes, then: lastlook claude --yes",
+                "Run: lastlook claude --update --yes",
             );
         }
         claude::Status::Off => {

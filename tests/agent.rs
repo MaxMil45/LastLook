@@ -1898,10 +1898,7 @@ fn doctor_reports_outdated_claude_hook_without_changing_settings() {
     fs::write(&settings_path, &old_matcher_json).unwrap();
     let (_, out, _) = s.lastlook(&["doctor"]);
     assert!(out.contains("older matcher"), "{out}");
-    assert!(
-        out.contains("lastlook claude --remove --yes, then: lastlook claude --yes"),
-        "{out}"
-    );
+    assert!(out.contains("lastlook claude --update --yes"), "{out}");
     assert_eq!(
         fs::read_to_string(&settings_path).unwrap(),
         old_matcher_json
@@ -1911,7 +1908,7 @@ fn doctor_reports_outdated_claude_hook_without_changing_settings() {
     let (_, claude_out, _) = s.lastlook(&["claude"]);
     assert!(claude_out.contains("older matcher"), "{claude_out}");
     assert!(
-        claude_out.contains("lastlook claude --remove --yes, then: lastlook claude --yes"),
+        claude_out.contains("lastlook claude --update --yes"),
         "{claude_out}"
     );
     assert_eq!(
@@ -1956,10 +1953,7 @@ fn doctor_reports_outdated_claude_hook_without_changing_settings() {
     fs::write(&settings_path, &old_args_json).unwrap();
     let (_, out, _) = s.lastlook(&["doctor"]);
     assert!(out.contains("older arguments"), "{out}");
-    assert!(
-        out.contains("lastlook claude --remove --yes, then: lastlook claude --yes"),
-        "{out}"
-    );
+    assert!(out.contains("lastlook claude --update --yes"), "{out}");
     assert_eq!(fs::read_to_string(&settings_path).unwrap(), old_args_json);
 
     // 5. Shell-form hook (no args array) with older matcher reports both matcher and arguments.
@@ -1978,10 +1972,7 @@ fn doctor_reports_outdated_claude_hook_without_changing_settings() {
     fs::write(&settings_path, &shell_form_json).unwrap();
     let (_, out, _) = s.lastlook(&["doctor"]);
     assert!(out.contains("older matcher and arguments"), "{out}");
-    assert!(
-        out.contains("lastlook claude --remove --yes, then: lastlook claude --yes"),
-        "{out}"
-    );
+    assert!(out.contains("lastlook claude --update --yes"), "{out}");
     assert_eq!(fs::read_to_string(&settings_path).unwrap(), shell_form_json);
 }
 
@@ -2036,6 +2027,14 @@ fn secrets_are_redacted_and_exceptions_use_the_original_file_and_line() {
             serde_json::json!({"owner":"zofia","repo":"workshop","path":"accepted.txt","message":"ok","content":content}),
         ),
         (
+            "mcp__github__create_gist",
+            serde_json::json!({"filename":"accepted.txt","content":content}),
+        ),
+        (
+            "mcp__github__update_issue_title",
+            serde_json::json!({"title":key}),
+        ),
+        (
             "mcp__github__add_issue_comment",
             serde_json::json!({"body":key}),
         ),
@@ -2075,5 +2074,120 @@ fn scanner_failure_warns_once_without_overriding_other_checks() {
         )
         .1
         .is_empty()
+    );
+}
+
+#[test]
+fn claude_update_only_refreshes_lastlook() {
+    let s = Sandbox::own_repo("email = \"block\"\n");
+    let path = s.claude_dir.join("settings.json");
+    let apply = ["claude", "--update", "--yes"];
+    assert!(!s.lastlook(&apply).0);
+    assert!(!path.exists());
+    fs::create_dir_all(&s.claude_dir).unwrap();
+    for bad in [
+        "{",
+        "{}",
+        r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"echo lastlook hook agent"}]}]}}"#,
+    ] {
+        fs::write(&path, bad).unwrap();
+        assert!(!s.lastlook(&apply).0);
+        assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+    }
+    let other = r#"{"type":"command", "command":"other"}"#;
+    let ours = r#"{"type":"command","command":"lastlook","args":["hook","agent","--old-flag"],"timeout":7}"#;
+    let raw = format!(
+        r#"{{"keep" : [ 1 ],"hooks":{{"PreToolUse":[{{"matcher":"Bash","hooks":[{other},{ours}]}}]}}}}"#
+    );
+    fs::write(&path, &raw).unwrap();
+    assert!(!s.lastlook(&["claude", "--remove", "--update", "--yes"]).0);
+    assert!(s.lastlook(&["claude", "--update"]).1.contains("--yes"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+    assert!(s.lastlook(&apply).0);
+    let updated = fs::read_to_string(&path).unwrap();
+    assert!(updated.contains(r#""keep" : [ 1 ]"#));
+    assert!(updated.contains(&format!(r#"{{"matcher":"Bash","hooks":[{other}]}}"#)));
+    let parsed: Value = serde_json::from_str(&updated).unwrap();
+    let handler = &parsed["hooks"]["PreToolUse"][0]["hooks"][0];
+    assert_eq!(handler["timeout"], 7);
+    assert_eq!(handler["args"], serde_json::json!(["hook", "agent"]));
+    assert!(s.lastlook(&["doctor"]).1.contains("ok       Claude Code"));
+    assert!(s.lastlook(&apply).1.contains("already up to date"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+    assert_eq!(
+        fs::read_to_string(s.root.path().join("lastlook/config.toml")).unwrap(),
+        "accounts = [\"zofia\"]\nemail = \"block\"\n"
+    );
+}
+
+#[test]
+fn github_mcp_gists_and_granular_writes() {
+    use serde_json::json;
+    let s = Sandbox::own_repo("");
+    assert!(s.lastlook(&["claude", "--yes"]).0);
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(s.claude_dir.join("settings.json")).unwrap())
+            .unwrap();
+    let matcher = regex::Regex::new(
+        settings["hooks"]["PreToolUse"][0]["matcher"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    for (tool, input) in [
+        ("update_issue_title", json!({"title":CREDIT})),
+        ("update_issue_body", json!({"body":CREDIT})),
+        ("update_issue_comment", json!({"body":CREDIT})),
+        (
+            "set_issue_fields",
+            json!({"fields":[{"number_value":1},{"text_value":CREDIT}]}),
+        ),
+        ("update_pull_request_title", json!({"title":CREDIT})),
+        ("update_pull_request_body", json!({"body":CREDIT})),
+        ("submit_pending_pull_request_review", json!({"body":CREDIT})),
+        ("add_pull_request_review_comment", json!({"body":CREDIT})),
+        (
+            "create_gist",
+            json!({"description":CREDIT,"filename":"a.txt","content":"ok"}),
+        ),
+        (
+            "update_gist",
+            json!({"description":CREDIT,"filename":"a.txt","content":"ok"}),
+        ),
+    ] {
+        let name = format!("mcp__github__{tool}");
+        assert!(matcher.is_match(&name));
+        let (_, out, _) = s.hook_tool(&name, input);
+        assert!(
+            out.contains("\"deny\"") && out.contains("Claude is credited"),
+            "{tool}"
+        );
+    }
+    for tool in [
+        "mcp__github__get_gist",
+        "mcp__github__list_gists",
+        "mcp__github__issue_read",
+        "mcp__github__pull_request_read",
+    ] {
+        assert!(!matcher.is_match(tool));
+        assert!(
+            s.hook_tool(tool, json!({"body":CREDIT,"content":CREDIT}))
+                .1
+                .is_empty()
+        );
+    }
+    s.write(".gitleaks.toml", "invalid [");
+    let name = "mcp__github__update_gist";
+    assert!(clean_publish(
+        &s.hook_tool(name, json!({"filename":"a.txt","content":CREDIT}))
+            .1
+    ));
+    assert!(
+        s.hook_tool(
+            name,
+            json!({"filename":"a.txt","content":"/home/zofia/test"})
+        )
+        .1
+        .contains("\"deny\"")
     );
 }

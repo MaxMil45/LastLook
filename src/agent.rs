@@ -52,7 +52,7 @@ struct HookInput {
     cwd: Option<String>,
 }
 
-const GITHUB_MCP_TOOLS: &[&str] = &[
+pub(crate) const GITHUB_MCP_TOOLS: &[&str] = &[
     "create_pull_request",
     "update_pull_request",
     "create_issue",
@@ -68,6 +68,16 @@ const GITHUB_MCP_TOOLS: &[&str] = &[
     "delete_file",
     "merge_pull_request",
     "enable_pull_request_auto_merge",
+    "create_gist",
+    "update_gist",
+    "update_issue_title",
+    "update_issue_body",
+    "update_issue_comment",
+    "set_issue_fields",
+    "update_pull_request_title",
+    "update_pull_request_body",
+    "submit_pending_pull_request_review",
+    "add_pull_request_review_comment",
 ];
 
 fn split_mcp_tool(tool_name: &str) -> Option<(&str, &str)> {
@@ -304,8 +314,13 @@ fn evaluate_targets(targets: Vec<GhTarget>, subject: &str) -> Option<String> {
                 unchecked.push("file names could not be checked".into());
             }
         }
-        let (policy, top, project) =
-            target_policy(&personal, target.cwd.as_deref(), target.repo.as_deref());
+        // Gists have no repository. Never borrow the checkout's exceptions.
+        let (policy, top, project) = if target.is_gist {
+            let project = config::Project::default();
+            (scan::policy(&personal, &project, None), None, project)
+        } else {
+            target_policy(&personal, target.cwd.as_deref(), target.repo.as_deref())
+        };
         batch.add(top, project, &target.texts);
         for text_item in target.texts {
             let scanned = if text_item.is_file {
@@ -405,6 +420,7 @@ fn extract_mcp_target(
     };
 
     let mut target = GhTarget {
+        is_gist: false,
         cwd: Some(clean_path(base_cwd)),
         repo,
         texts: Vec::new(),
@@ -413,9 +429,37 @@ fn extract_mcp_target(
     };
 
     match tool {
-        "create_or_update_file" => {
-            let file_path = check_mcp_file_path(map.get("path"), "path", &mut target);
-            check_mcp_text_field(map, "message", Some("commit message"), tool, &mut target);
+        "set_issue_fields" => {
+            if let Some(fields) = map.get("fields").and_then(Value::as_array) {
+                for (idx, field) in fields.iter().enumerate() {
+                    let label = format!("fields[{}].text_value", idx + 1);
+                    match field.get("text_value") {
+                        Some(Value::String(text)) if !text.is_empty() => {
+                            target.texts.push(TextItem::plain(label, text.clone()))
+                        }
+                        Some(Value::String(_) | Value::Null) | None => {}
+                        _ => target.unchecked.push(format!("{label} was not text")),
+                    }
+                }
+            } else {
+                target
+                    .unchecked
+                    .push(format!("{tool} had no readable fields list"));
+            }
+        }
+        "update_issue_title" | "update_pull_request_title" => {
+            check_mcp_text_field(map, "title", Some("title"), tool, &mut target);
+        }
+        "create_gist" | "update_gist" | "create_or_update_file" => {
+            let path_key = if tool == "create_or_update_file" {
+                check_mcp_text_field(map, "message", Some("commit message"), tool, &mut target);
+                "path"
+            } else {
+                target.is_gist = true;
+                check_mcp_text_field(map, "description", None, tool, &mut target);
+                "filename"
+            };
+            let file_path = check_mcp_file_path(map.get(path_key), path_key, &mut target);
             let label = file_path.as_deref().unwrap_or("content");
             match map.get("content") {
                 Some(val) if !val.is_null() => check_mcp_file_content(
@@ -494,6 +538,10 @@ fn extract_mcp_target(
             let missing_body = matches!(
                 tool,
                 "add_issue_comment"
+                    | "update_issue_comment"
+                    | "update_issue_body"
+                    | "update_pull_request_body"
+                    | "add_pull_request_review_comment"
                     | "add_comment_to_pending_review"
                     | "add_reply_to_pull_request_comment"
             )
@@ -1093,6 +1141,7 @@ impl TextItem {
 }
 
 struct GhTarget {
+    is_gist: bool,
     cwd: Option<PathBuf>,
     repo: Option<String>,
     texts: Vec<TextItem>,
@@ -1198,6 +1247,7 @@ fn walk_commands(
                 EvalScript::Dynamic(raw) => {
                     if contains_gh_token(&raw) {
                         targets.push(GhTarget {
+                            is_gist: false,
                             cwd: state.cwd.clone(),
                             repo: None,
                             texts: Vec::new(),
@@ -2358,6 +2408,7 @@ fn inspect_xargs_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
             Some(target)
         }
         None => Some(GhTarget {
+            is_gist: false,
             cwd: state.cwd.clone(),
             repo: None,
             texts: Vec::new(),
@@ -2447,6 +2498,7 @@ fn inspect_gh_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
     }
 
     let mut target = GhTarget {
+        is_gist: false,
         cwd: state.cwd.clone(),
         repo: None,
         texts: Vec::new(),

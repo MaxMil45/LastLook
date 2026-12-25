@@ -113,8 +113,22 @@ because others may already have a copy.
 | `lastlook check --all` | Check the whole history, including what is already published |
 | `lastlook check --list` | Show every problem, even when there are many of the same kind |
 | `lastlook text pr.md` | Check a pull request description before you post it |
-| `lastlook claude` | Preview turning on Claude Code checks for `gh` commands and GitHub MCP PR/issue/comment/review/file/merge tools (off by default; add `--yes` to enable, `--remove --yes` to turn off) |
+| `lastlook claude` | Preview turning on Claude Code checks for `gh` commands and GitHub MCP PR/issue/comment/review/gist/file/merge tools (off by default; add `--yes` to enable, `--remove --yes` to turn off) |
 | `lastlook install`, `lastlook uninstall` | Turn it on or off for one project |
+
+### Updating Claude Code checks
+
+After installing a newer LastLook, run `lastlook doctor`. If the hook is outdated or its
+executable has moved, preview the change with `lastlook claude --update` and apply it with
+`lastlook claude --update --yes`. This refreshes the installed hook without changing other
+settings or your checking preferences. It leaves a current hook alone. For first-time setup,
+use `lastlook claude --yes`.
+
+LastLook checks gist descriptions, filenames and contents (`create_gist`, `update_gist`).
+It also checks single-field issue and pull request title and body edits, edited conversation
+comments, custom issue text fields, pending review submissions and review comments.
+Credit rules apply to published messages and descriptions, never to file contents.
+Gists use your personal settings without exceptions from the current repository.
 
 ### Secrets in Claude Code
 
@@ -154,9 +168,7 @@ With `require`, credits are welcome and you get a reminder when none of the new 
   tools from Claude Code before they run (it cannot expand shell variables, command substitutions,
   `xargs` arguments, PowerShell splatting or scripts that call `gh`, and says so when it sees them;
   encoded file contents and content over 10 MB, or hook inputs over 16 MB, are reported as not
-  checked; reading tools stay quiet; `lastlook doctor` reports when an existing Claude Code hook has
-  an older matcher or arguments and says to run `lastlook claude --remove --yes` then
-  `lastlook claude --yes`). GitHub MCP gist and granular update/review tools are not yet covered.
+  checked). Gist writes and the smaller issue and review edits are covered too. Reading tools stay quiet.
 - It cannot look inside videos, older `.doc` files or files with a password. In a push it searches them
   only for your username, and skips files over 10 MB. The report says so.
 - In a PDF, it cannot tell that a black box covers text that is still there, or read words in a scanned
