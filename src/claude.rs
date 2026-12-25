@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MATCHER: &str = "Bash|PowerShell";
+const MATCHER: &str = "^(Bash|PowerShell|mcp__.*__(create_pull_request|update_pull_request|create_issue|update_issue|issue_write|add_issue_comment|add_comment_to_pending_review|add_reply_to_pull_request_comment|pull_request_review_write|create_pull_request_review))$";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Status {

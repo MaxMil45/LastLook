@@ -112,17 +112,19 @@ impl Sandbox {
         )
     }
 
-    fn hook(&self, tool_name: &str, command: &str) -> (i32, String, String) {
+    fn hook_tool(&self, tool_name: &str, tool_input: Value) -> (i32, String, String) {
         let payload = serde_json::json!({
             "session_id": "test-session",
             "cwd": self.repo,
             "hook_event_name": "PreToolUse",
             "tool_name": tool_name,
-            "tool_input": {
-                "command": command,
-            }
+            "tool_input": tool_input,
         });
         self.hook_raw(&payload.to_string())
+    }
+
+    fn hook(&self, tool_name: &str, command: &str) -> (i32, String, String) {
+        self.hook_tool(tool_name, serde_json::json!({ "command": command }))
     }
 
     fn deny_reason(&self, tool_name: &str, command: &str) -> String {
@@ -896,4 +898,308 @@ fn dynamic_gh_subcommands_and_shell_wrappers_are_handled() {
         "PowerShell",
         r#"pwsh -Command "gh pr create -t ok --body '/home/zofia/dev'""#,
     );
+}
+
+#[test]
+fn body_file_replaced_by_cp_or_mv_in_same_command_is_checked() {
+    let s = Sandbox::own_repo("");
+    s.write("clean.md", "All good.\n");
+    s.write("bad.md", "See /home/zofia/dev\n");
+
+    // Pre-existing clean file written, then replaced by cp/mv from a leaking file.
+    for cmd in [
+        "cat > body.md <<'EOF'\nclean\nEOF\ncp bad.md body.md\ngh pr create -t ok --body-file body.md",
+        "cat > body.md <<'EOF'\nclean\nEOF\nmv bad.md body.md\ngh pr create -t ok --body-file body.md",
+        "cp bad.md sub/ && gh pr create -t ok --body-file sub/bad.md",
+        "cp --target-directory=sub bad.md && gh pr create -t ok --body-file sub/bad.md",
+        "cat > body.md <<'EOF'\nclean\nEOF\ncp bad.md body.md\ncat > bad.md <<'EOF'\nclean\nEOF\ngh pr create -t ok --body-file body.md",
+        "cat > src.md <<'EOF'\n/home/zofia/dev\nEOF\ncp src.md body.md\ncat > src.md <<'EOF'\nclean\nEOF\ngh pr create -t ok --body-file body.md",
+    ] {
+        s.deny_reason("Bash", cmd);
+    }
+
+    // PowerShell Copy-Item / Move-Item / Rename-Item.
+    for cmd in [
+        "'clean' | Set-Content body.md; Copy-Item bad.md body.md; gh pr create -t ok --body-file body.md",
+        "'clean' | Set-Content body.md; Move-Item bad.md body.md; gh pr create -t ok --body-file body.md",
+        "Rename-Item -Path bad.md -NewName body.md; gh pr create -t ok --body-file body.md",
+    ] {
+        s.deny_reason("PowerShell", cmd);
+    }
+
+    // Replacing with unreadable/dynamic source or in-place edit reports "did not check".
+    for cmd in [
+        "cat > body.md <<'EOF'\nclean\nEOF\ncp $SRC body.md\ngh pr create -t ok --body-file body.md",
+        "cat > body.md <<'EOF'\nclean\nEOF\ncp missing.md body.md\ngh pr create -t ok --body-file body.md",
+        "cat > body.md <<'EOF'\nclean\nEOF\nsed -i 's/clean/dirty/' body.md\ngh pr create -t ok --body-file body.md",
+    ] {
+        let (user, _) = s.allowed_notice("Bash", cmd);
+        assert!(user.to_lowercase().contains("not check"), "{cmd}: {user}");
+    }
+
+    // Replacing with a clean file stays silent.
+    s.allowed_silent(
+        "Bash",
+        "cat > body.md <<'EOF'\nold\nEOF\ncp clean.md body.md\ngh pr create -t ok --body-file body.md",
+    );
+    // tee with stdout redirected to /dev/null still checks the written file.
+    s.deny_reason(
+        "Bash",
+        "echo '/home/zofia/dev' | tee body.md > /dev/null && gh pr create -t ok --body-file body.md",
+    );
+}
+
+#[test]
+fn xargs_gh_is_noticed_without_noisy_non_publishing_commands() {
+    let s = Sandbox::own_repo("");
+
+    for cmd in [
+        r#"echo "--body /home/zofia/dev" | xargs gh pr comment 1"#,
+        r#"echo "pr comment 1 --body /home/zofia/dev" | xargs gh"#,
+        r#"find . -name '*.md' | xargs gh gist create"#,
+        r#"echo "hi" | xargs -I{} gh pr comment 1 --body "{}""#,
+        r#"echo "--body=/home/zofia/dev" | xargs -I{} gh pr comment {} --body 'clean'"#,
+        r#"cat args.txt | xargs -0 gh pr create -t ok --body"#,
+        r#"echo "a.md" | xargs -I{} bash -c 'gh pr create -t ok --body-file {}'"#,
+    ] {
+        let (user, _) = s.allowed_notice("Bash", cmd);
+        assert!(user.to_lowercase().contains("not check"), "{cmd}: {user}");
+    }
+
+    // Static leaks under xargs are still blocked.
+    s.deny_reason(
+        "Bash",
+        r#"echo 1 2 | xargs -I{} gh pr comment {} --body "/home/zofia/dev""#,
+    );
+    s.deny_reason(
+        "Bash",
+        r#"xargs gh pr create -t ok --body "/home/zofia/dev" < args.txt"#,
+    );
+
+    // Non-publishing or read-only xargs commands stay silent.
+    for cmd in [
+        "echo 1 2 | xargs -I{} gh pr view {}",
+        "echo 1 2 | xargs gh pr list",
+        "echo foo | xargs echo",
+        "find . -name '*.rs' | xargs rg needle",
+        "xargs gh api -X GET repos/zofia/work/pulls",
+    ] {
+        s.allowed_silent("Bash", cmd);
+    }
+}
+
+#[test]
+fn powershell_splatting_with_gh_is_noticed() {
+    let s = Sandbox::own_repo("");
+
+    for cmd in [
+        "gh @args",
+        "gh pr @params",
+        "gh pr create @params",
+        "gh pr comment 1 @global:opts",
+        "gh pr merge 12 --merge @opts",
+        "gh api repos/zofia/work/issues @params",
+        "gh pr merge 12 --merge --match-head-commit @sha",
+    ] {
+        let (user, _) = s.allowed_notice("PowerShell", cmd);
+        assert!(user.to_lowercase().contains("not check"), "{cmd}: {user}");
+    }
+
+    // Static leak alongside a splat is still blocked.
+    s.deny_reason(
+        "PowerShell",
+        r#"gh pr create --body '/home/zofia/dev' @params"#,
+    );
+
+    // Quoted @name is literal text, not splatting; non-gh splats stay silent.
+    s.allowed_silent("PowerShell", r#"gh pr comment 1 --body '@alex'"#);
+    s.allowed_silent("PowerShell", "Write-Host @args");
+    s.allowed_silent("PowerShell", "gh pr view @args");
+}
+
+#[test]
+fn non_text_dynamic_flags_are_quiet_while_text_flags_still_warn() {
+    let s = Sandbox::own_repo("");
+
+    for (tool, cmd) in [
+        ("Bash", "gh pr merge 42 --merge --match-head-commit $SHA"),
+        (
+            "Bash",
+            r#"gh pr merge 42 --merge --match-head-commit "$SHA""#,
+        ),
+        ("Bash", "gh pr merge 42 --merge --match-head-commit=$SHA"),
+        (
+            "Bash",
+            "gh pr merge 42 --merge --match-head-commit $(git rev-parse HEAD)",
+        ),
+        (
+            "PowerShell",
+            "gh pr merge 42 --merge --match-head-commit $sha",
+        ),
+        (
+            "Bash",
+            r#"gh pr create --title "Clean" --body "Clean" --base "$BASE" --head "$HEAD""#,
+        ),
+        (
+            "Bash",
+            r#"gh pr edit 42 --add-label "$LABEL" --milestone "$MS""#,
+        ),
+        ("Bash", r#"gh issue close 42 --reason "$REASON""#),
+        (
+            "Bash",
+            r#"gh release create v1.0 --title "v1.0" --notes "ok" --target "$SHA""#,
+        ),
+    ] {
+        s.allowed_silent(tool, cmd);
+    }
+
+    // Dynamic title, body, or subject MUST still emit "did not check".
+    for (tool, cmd) in [
+        (
+            "Bash",
+            "gh pr merge 42 --merge --match-head-commit $SHA --subject \"$TITLE\"",
+        ),
+        (
+            "Bash",
+            "gh pr merge 42 --merge --match-head-commit $SHA --body \"$BODY\"",
+        ),
+        ("Bash", r#"gh pr create --title "$TITLE" --body "ok""#),
+        ("Bash", r#"gh pr create --title "ok" --body "$BODY""#),
+        ("Bash", r#"gh pr merge 42 --merge $EXTRA_FLAGS"#),
+    ] {
+        let (user, _) = s.allowed_notice(tool, cmd);
+        assert!(user.to_lowercase().contains("not check"), "{cmd}: {user}");
+    }
+
+    // Static leak alongside --match-head-commit $SHA still blocks.
+    s.deny_reason(
+        "Bash",
+        r#"gh pr merge 42 --merge --match-head-commit $SHA --body "/home/zofia/dev""#,
+    );
+}
+
+#[test]
+fn github_mcp_tools_are_checked_and_matcher_covers_them() {
+    let s = Sandbox::own_repo("");
+
+    // Installed settings matcher covers Bash, PowerShell, and GitHub MCP write tools.
+    assert!(s.lastlook(&["claude", "--yes"]).0);
+    let settings = fs::read_to_string(s.claude_dir.join("settings.json")).unwrap();
+    let parsed: Value = serde_json::from_str(&settings).unwrap();
+    let matcher = parsed["hooks"]["PreToolUse"][0]["matcher"]
+        .as_str()
+        .unwrap();
+    assert!(matcher.contains("mcp__.*__"), "{matcher}");
+    assert!(matcher.contains("create_pull_request"), "{matcher}");
+    assert!(matcher.contains("add_issue_comment"), "{matcher}");
+    assert!(matcher.contains("issue_write"), "{matcher}");
+
+    // Blocking findings on MCP tools (own repo).
+    for (tool, input) in [
+        (
+            "mcp__github__create_pull_request",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "title": "Fix /home/zofia/dev",
+                "body": "clean"
+            }),
+        ),
+        (
+            "mcp__github__issue_write",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "method": "create",
+                "title": "Bug",
+                "body": format!("Details\n\n{CREDIT}")
+            }),
+        ),
+        (
+            "mcp__gh__add_issue_comment",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "issue_number": 7,
+                "body": "See C:\\Users\\zofia\\repo"
+            }),
+        ),
+        (
+            "mcp__github__create_pull_request_review",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "pull_number": 3,
+                "body": "Looks ok",
+                "comments": [{"path": "a.rs", "body": "Fix /Users/zofia/x"}]
+            }),
+        ),
+    ] {
+        let (code, stdout, stderr) = s.hook_tool(tool, input);
+        assert_eq!(code, 0, "{tool} stderr: {stderr}");
+        let json: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            json["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{tool}: {json}"
+        );
+    }
+
+    // Someone else's repo softens AI credit to a warning.
+    let (code, stdout, stderr) = s.hook_tool(
+        "mcp__github__add_issue_comment",
+        serde_json::json!({
+            "owner": "other",
+            "repo": "repo",
+            "issue_number": 1,
+            "body": CREDIT
+        }),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let json: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        json["hookSpecificOutput"]
+            .get("permissionDecision")
+            .is_none(),
+        "{json}"
+    );
+    assert!(
+        json["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("Claude is credited"),
+        "{json}"
+    );
+
+    // Clean MCP calls and unrelated read-only MCP calls stay silent.
+    for (tool, input) in [
+        (
+            "mcp__github__create_pull_request",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "title": "Fix parser",
+                "body": "See C:\\Users\\alex\\dev"
+            }),
+        ),
+        (
+            "mcp__github__get_file_contents",
+            serde_json::json!({
+                "owner": "zofia",
+                "repo": "work",
+                "path": "README.md"
+            }),
+        ),
+    ] {
+        let (code, stdout, stderr) = s.hook_tool(tool, input);
+        assert_eq!(code, 0, "{tool} stderr: {stderr}");
+        assert!(stdout.is_empty(), "{tool}: {stdout}");
+    }
+
+    // Missing body on comment tool emits "did not check".
+    let (code, stdout, _) = s.hook_tool(
+        "mcp__github__add_issue_comment",
+        serde_json::json!({"owner": "zofia", "repo": "work", "issue_number": 1}),
+    );
+    assert_eq!(code, 0);
+    assert!(stdout.to_lowercase().contains("not check"), "{stdout}");
 }
