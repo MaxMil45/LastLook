@@ -21,9 +21,17 @@ const COMMON: &[&str] = &[
     "you",
 ];
 
+struct Patterns {
+    /// Only the names. Much quicker, and enough to pass over most large files.
+    names: Regex,
+    text: Regex,
+    /// For files that are not text, where the byte before a path says nothing about the path.
+    binary: Regex,
+}
+
 pub struct Matcher {
-    sure: Option<Regex>,
-    unsure: Option<Regex>,
+    sure: Option<Patterns>,
+    unsure: Option<Patterns>,
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -33,7 +41,7 @@ pub enum Hit {
     Unsure,
 }
 
-fn build(names: &[&String]) -> Result<Option<Regex>> {
+fn build(names: &[&String]) -> Result<Option<Patterns>> {
     if names.is_empty() {
         return Ok(None);
     }
@@ -46,8 +54,9 @@ fn build(names: &[&String]) -> Result<Option<Regex>> {
     let names = names.replace(' ', r"\ ");
     // One or more separators: plain, escaped in JSON or code, or encoded in a URL.
     let sep = r"(?:[\\/]|%5C|%2F)+";
-    let end = r"(?:[^\p{L}\p{N}_-]|$)";
-    Ok(Some(Regex::new(&format!(
+    // A full stop can end a sentence. With more letters after it, it is someone else's name.
+    let end = r"(?:\.*(?:[^\p{L}\p{N}_.-]|$))";
+    let text = format!(
         r"(?x)
           (?i:\b[a-z](?::|%3A) {sep} (?:users|documents\ and\ settings) {sep} (?:{names})) {end}
         | (?i:/[a-z]/users/(?:{names})) {end}
@@ -56,7 +65,22 @@ fn build(names: &[&String]) -> Result<Option<Regex>> {
         | (?i:\\+home\\+(?:{names})) {end}
         | (?i:\b[a-z]--Users-(?:{names})) (?:[^\p{{L}}\p{{N}}_]|$)
         "
-    ))?))
+    );
+    // Databases put the length of a text, or the text before it, right against a path. Web addresses
+    // look much like Mac and Linux paths, so before those only one unbroken word is accepted.
+    let binary = format!(
+        r"{text}
+        | (?i:[a-z]:\\+(?:users|documents\ and\ settings)\\+(?:{names})) {end}
+        | [A-Za-z]:/+Users/+ (?i:{names}) {end}
+        | (?:^|[^\w.\-/:=?&%]) [\w\-]+ /(?:Users|home)/ (?i:{names}) {end}
+        | (?i:[a-z]--Users-(?:{names})) (?:[^\p{{L}}\p{{N}}_]|$)
+        "
+    );
+    Ok(Some(Patterns {
+        names: Regex::new(&format!("(?ix){names}"))?,
+        text: Regex::new(&text)?,
+        binary: Regex::new(&binary)?,
+    }))
 }
 
 impl Matcher {
@@ -71,15 +95,25 @@ impl Matcher {
         })
     }
 
-    pub fn find(&self, line: &[u8]) -> Option<Hit> {
-        let hit = |re: &Option<Regex>| re.as_ref().is_some_and(|re| re.is_match(line));
-        if hit(&self.sure) {
+    fn hit(&self, matches: impl Fn(&Patterns) -> bool) -> Option<Hit> {
+        if self.sure.as_ref().is_some_and(&matches) {
             Some(Hit::Sure)
-        } else if hit(&self.unsure) {
+        } else if self.unsure.as_ref().is_some_and(&matches) {
             Some(Hit::Unsure)
         } else {
             None
         }
+    }
+
+    pub fn find(&self, line: &[u8]) -> Option<Hit> {
+        self.hit(|patterns| patterns.text.is_match(line))
+    }
+
+    pub fn find_in_binary(&self, content: &[u8]) -> Option<Hit> {
+        self.hit(|patterns| patterns.names.is_match(content))?;
+        // Bytes that are not letters in any encoding must not hide a path next to them.
+        let content = String::from_utf8_lossy(content);
+        self.hit(|patterns| patterns.binary.is_match(content.as_bytes()))
     }
 }
 
@@ -108,6 +142,9 @@ mod tests {
             r"\\wsl$\Ubuntu\home\zofia\dev",
             r"C--Users-zofia--claude",
             r"C:\Users\zofia",
+            r"It is in C:\Users\zofia.",
+            r"/home/zofia...",
+            r"/home/zofia/.ssh",
         ] {
             assert_eq!(find("zofia", text), Some(Hit::Sure), "missed: {text}");
         }
@@ -124,6 +161,10 @@ mod tests {
             r"C:\Users\me",
             r"C:\Users\zofia2\dev",
             r"C:\Users\zofiab",
+            r"C:\Users\zofia.other\dev",
+            r"/home/zofia.other/dev",
+            r#""C:\\Users\\zofia.other\\dev""#,
+            r"C:\Users\zofia.2\dev",
             "https://api.github.com/users/zofia/repos",
             "https://example.com/home/zofia",
             "GET /users/zofia",
