@@ -90,6 +90,15 @@ fn belongs_in(file: &str) -> bool {
         || ends.iter().any(|e| name.ends_with(e))
 }
 
+/// Only the exact form Git writes, with one address and nothing after it.
+fn is_sign_off(line: &str) -> bool {
+    line.split_once(':').is_some_and(|(key, person)| {
+        key.eq_ignore_ascii_case("signed-off-by")
+            && person.trim_end().ends_with('>')
+            && person.matches('@').count() == 1
+    })
+}
+
 /// Looks for the addresses you listed as personal, inside files.
 pub struct Listed {
     patterns: Option<Patterns>,
@@ -142,6 +151,12 @@ impl Listed {
         self.patterns
             .as_ref()
             .is_some_and(|p| p.text.is_match(text))
+    }
+
+    /// Like `find`, for a commit or tag message. `git commit -s` adds a line with your own name and
+    /// address on purpose, because some projects ask for it, so that line may have them.
+    pub fn find_in_message(&self, line: &str) -> bool {
+        self.find(line.as_bytes()) && !is_sign_off(line)
     }
 
     pub fn find_in_line(&self, file: &str, line: &[u8]) -> bool {

@@ -36,14 +36,18 @@ It runs by itself each time you `git push`. Your files are never sent anywhere.
 | **File paths** | Home folder paths with **your real username**. Examples such as `C:\Users\alex` are ignored | Stops the push |
 | **File names** | Files and folders with your real username in their name. Usernames of three letters or fewer, and common ones such as `admin`, are left out here | Warns |
 | **Private files** | Files that are rarely meant to be shared: `.env` (not `.env.example`), private keys such as `id_rsa`, and the personal settings, sign-ins and chats that AI assistants save. `CLAUDE.md` and `AGENTS.md` are fine | Warns |
-| **Email** | Commits that use an address you listed as personal, and files with that address inside. Licences, author lists, package details and lock files may contain it | Warns |
+| **Email** | Commits that use an address you listed as personal, and files, commit messages and tag messages with that address inside. Licences, author lists, package details, lock files and your own `Signed-off-by` line may contain it | Warns |
 | **Photos** | The location, in JPEG, PNG, WebP, TIFF and HEIC. Also a saved name or camera serial number | Stops for a location, warns for the rest |
 | **Word, Excel, PowerPoint** | Tracked changes, comments, hidden text, your username in a path, and locations in pictures inside. Also author names, hidden sheets or slides, and speaker notes | Stops for the first group, warns for the second |
 | **PDFs** | Comments, redaction marks that were never applied, your username in a path, and locations in pictures inside. Also author names and attached files | Stops for the first group, warns for the second |
-| **Secrets** | Keys and tokens, found by [gitleaks](https://github.com/gitleaks/gitleaks) if you have it installed | Stops the push |
+| **Secrets** | Keys and tokens in files, commit messages and tag messages, found by [gitleaks](https://github.com/gitleaks/gitleaks) if you have it installed | Stops the push |
 
 It looks at every new commit, so something you added and then deleted is still caught. It also reads
 UTF-16 files, which Windows PowerShell often writes and Git shows only as "Binary files differ".
+
+A commit message is checked when you commit, and again when you push, together with the messages of new
+annotated tags. If gitleaks is missing or takes longer than three seconds, the commit goes ahead quietly and
+the push says what was not checked.
 
 ## Install
 
@@ -112,7 +116,7 @@ because others may already have a copy.
 | `lastlook check` | Check commits you have not pushed yet |
 | `lastlook check --all` | Check the whole history, including what is already published |
 | `lastlook check --list` | Show every problem, even when there are many of the same kind |
-| `lastlook text pr.md` | Check a pull request description before you post it |
+| `lastlook text pr.md` | Check a pull request description before you post it, also for keys and tokens |
 | `lastlook claude` | Preview turning on Claude Code checks for `gh` commands and GitHub MCP PR/issue/comment/review/gist/file/merge tools (off by default; add `--yes` to enable, `--remove --yes` to turn off) |
 | `lastlook install`, `lastlook uninstall` | Turn it on or off for one project |
 

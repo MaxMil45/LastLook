@@ -932,3 +932,193 @@ fn files_that_are_rarely_meant_to_be_shared_give_a_warning() {
     let text = w.accepted();
     assert!(text.contains("found nothing"), "{text}");
 }
+
+// Put together here so that this file does not itself look like a leak.
+fn made_up_key() -> String {
+    ["ghp", "_", "x7Kq2mVb9RtLw4ZnYc6HdJf8SgPa3QeUo5Ti"].concat()
+}
+
+/// Without gitleaks there is nothing to look with, and the report must say so.
+fn no_scanner(text: &str) -> bool {
+    let missing = text.contains("NOT checked: secrets (gitleaks is not installed)");
+    if missing {
+        assert!(std::env::var("LASTLOOK_TEST_GITLEAKS").is_err(), "{text}");
+    }
+    missing
+}
+
+fn first_id(text: &str) -> String {
+    let id = text.split("id ").nth(1).unwrap_or_else(|| panic!("{text}"));
+    id.split_whitespace().next().unwrap().into()
+}
+
+#[test]
+fn a_key_in_a_commit_message_stops_the_push() {
+    let w = World::new("");
+    let key = made_up_key();
+    w.commit("a.txt", "a", "first");
+    w.commit("b.txt", "b", &format!("second\n\nworks with {key}"));
+    w.commit("c.txt", "c", "third");
+    let sha = w.git(&["rev-parse", "--short=8", "HEAD~1"]);
+    let (ok, text) = w.push();
+    if no_scanner(&text) {
+        return assert!(ok, "{text}");
+    }
+    assert!(!ok && text.contains("PUSH STOPPED: 1 problem"), "{text}");
+    let place = format!("commit {}  in the message, line 3", sha.trim());
+    assert!(text.contains(&place), "{text}");
+    assert!(!text.contains(&key), "must not repeat the key: {text}");
+    assert!(text.contains("\"reword\""), "says how to fix it: {text}");
+
+    // The answer stays the same when the commit is rewritten, and covers only this line.
+    let id = first_id(&text);
+    assert!(w.lastlook(&["allow", &id, "--reason", "made up"]).0);
+    w.git(&["commit", "-q", "--amend", "--no-verify", "-am", "third"]);
+    w.accepted();
+    let other = key.replace("x7Kq", "y8Lr");
+    w.commit("d.txt", "d", &format!("fourth\n\nworks with {other}"));
+    w.refused("in the message, line 3");
+}
+
+#[test]
+fn a_key_in_a_tag_message_stops_the_push() {
+    let w = World::new("");
+    let key = made_up_key();
+    w.commit("a.txt", "a", "a");
+    w.accepted();
+    w.git(&["tag", "-a", "v1", "-m", &format!("v1\n\n{key}")]);
+    let (ok, text) = w.try_in("git", &w.repo, &["push", "origin", "v1"]);
+    if no_scanner(&text) {
+        return assert!(ok, "{text}");
+    }
+    assert!(!ok && text.contains("in tag v1, line 3"), "{text}");
+    assert!(!text.contains(&key), "must not repeat the key: {text}");
+    assert!(text.contains("git tag -f -a"), "says how to fix it: {text}");
+    assert!(w.lastlook(&["allow", &first_id(&text), "--reason", "x"]).0);
+    assert!(w.try_in("git", &w.repo, &["push", "origin", "v1"]).0);
+}
+
+#[test]
+fn allowing_one_private_key_does_not_allow_them_all() {
+    let w = World::new("");
+    let block = |middle: &str| {
+        let mark = ["PRIVATE", " KEY-----"].concat();
+        let body = format!("MIIEpAIBAAKCAQEA{middle}SgPa3QeUo5TiAAbbCCddEEffGG");
+        format!("add\n\n-----BEGIN RSA {mark}\n{body}\n{body}\n-----END RSA {mark}\n")
+    };
+    w.commit("a.txt", "a", &block("x7Kq2mVb9RtLw4ZnYc6HdJf8"));
+    let (_, text) = w.push();
+    if no_scanner(&text) {
+        return;
+    }
+    assert!(text.contains("PUSH STOPPED"), "{text}");
+    assert!(w.lastlook(&["allow", &first_id(&text), "--reason", "x"]).0);
+    w.accepted();
+    w.commit("b.txt", "b", &block("k3Wp8nTc5YsHe2QxVd7BjGm4"));
+    w.refused("in the message, line 3");
+}
+
+#[test]
+fn a_personal_email_in_a_message_follows_the_email_setting() {
+    let message = "Fix\n\nAsk zofia@home.example about it";
+    let settings = "emails = [\"zofia@home.example\"]\n";
+    let w = World::new(settings);
+    w.commit("a.txt", "a", message);
+    let text = w.accepted();
+    assert!(text.contains("Warnings:"), "{text}");
+    assert!(text.contains("in the message, line 3"), "{text}");
+
+    let w = World::new(&format!("{settings}email = \"block\"\n"));
+    w.write("a.txt", "a");
+    w.git(&["add", "-A"]);
+    let (ok, text) = w.try_in("git", &w.repo, &["commit", "-m", message]);
+    assert!(!ok && text.contains("COMMIT STOPPED"), "{text}");
+    assert!(text.contains("Nothing was committed"), "{text}");
+    w.commit("a.txt", "a", message);
+    let text = w.refused("in the message, line 3");
+    assert!(!text.contains("zofia@home"), "{text}");
+    assert!(w.lastlook(&["allow", &first_id(&text), "--reason", "x"]).0);
+    w.accepted();
+    // What is allowed in a push is allowed in a commit too.
+    w.write("b.txt", "b");
+    w.git(&["add", "-A"]);
+    w.git(&["commit", "-qm", message]);
+
+    w.git(&["tag", "-a", "v1", "-m", "Mail zofia@home.example"]);
+    let (ok, text) = w.try_in("git", &w.repo, &["push", "origin", "v1"]);
+    assert!(!ok && text.contains("in tag v1, line 1"), "{text}");
+
+    let w = World::new(&format!("{settings}email = \"off\"\n"));
+    w.commit("a.txt", "a", message);
+    let text = w.accepted();
+    assert!(!text.contains("file names, email"), "{text}");
+}
+
+#[test]
+fn your_own_sign_off_line_may_have_your_personal_email() {
+    let w = World::new("emails = [\"zofia@home.example\"]\nemail = \"block\"\n");
+    let sign = "Signed-off-by: Zofia <zofia@home.example>";
+    w.commit("a.txt", "a", &format!("a\n\n{sign}"));
+    w.accepted();
+    for line in [
+        "Reviewed-by: Zofia <zofia@home.example>",
+        "Signed-off-by: zofia@home.example <1+zofia@users.noreply.github.com>",
+    ] {
+        w.commit("a.txt", line, &format!("a\n\n{line}"));
+        w.refused("in the message, line 3");
+        w.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    }
+}
+
+/// Git shows the author in the editor, and leaves those lines out of the commit.
+#[test]
+fn notes_from_git_in_the_editor_are_not_part_of_the_message() {
+    let w = World::new("emails = [\"zofia@home.example\"]\nemail = \"block\"\n");
+    w.write("msg", "Fix\n\n# Author:    Zofia <zofia@home.example>\n");
+    let (ok, text) = w.lastlook(&["hook", "commit-msg", "msg"]);
+    assert!(ok, "{text}");
+    w.git(&["config", "core.commentChar", ";"]);
+    let (ok, text) = w.lastlook(&["hook", "commit-msg", "msg"]);
+    assert!(!ok, "{text}");
+}
+
+#[test]
+fn a_key_stops_the_commit_and_is_found_in_text() {
+    let w = World::new("");
+    let key = made_up_key();
+    w.write("pr.md", format!("Adds a thing.\n\ntoken {key}\n"));
+    let (ok, text) = w.lastlook(&["text", "pr.md"]);
+    if no_scanner(&text) {
+        assert!(ok, "{text}");
+        // A commit stays quiet, and the push says what was not checked.
+        let (ok, text) = w.lastlook(&["hook", "commit-msg", "pr.md"]);
+        return assert!(ok && text.is_empty(), "{text}");
+    }
+    assert!(!ok && text.contains("line 3"), "{text}");
+    assert!(text.contains("Checked: AI credit, file paths, secrets."));
+    assert!(!text.contains(&key), "{text}");
+    w.write("pr.md", "Adds a thing.");
+    w.git(&["add", "-A"]);
+    let message = format!("add\n\ntoken {key}");
+    let (ok, text) = w.try_in("git", &w.repo, &["commit", "-m", &message]);
+    assert!(!ok && text.contains("COMMIT STOPPED"), "{text}");
+    assert!(!text.contains(&key), "{text}");
+    assert!(text.contains("Nothing was committed"), "{text}");
+    assert!(w.lastlook(&["allow", &first_id(&text), "--reason", "x"]).0);
+    w.git(&["commit", "-qm", &message]);
+    w.accepted();
+}
+
+/// A scanner that cannot run must not stop work, and must not be counted as a check.
+#[test]
+fn a_failed_secrets_check_is_reported() {
+    let w = World::new("");
+    w.commit(".gitleaks.toml", "invalid [", "Fix");
+    let text = w.accepted();
+    assert!(text.contains("NOT checked: secrets ("), "{text}");
+    assert!(!text.contains("email, secrets"), "{text}");
+    w.write("b.txt", "b");
+    w.git(&["add", "-A"]);
+    let text = w.git(&["commit", "-m", "b"]);
+    assert!(!text.contains("LastLook"), "{text}");
+}

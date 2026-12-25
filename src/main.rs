@@ -24,8 +24,13 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use email::Address;
 use git::{Range, Repo};
-use report::Wording;
-use std::{fs, io::Read, path::PathBuf, process::ExitCode};
+use report::{Fix, Wording};
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 /// Checks what you are about to push for things you did not mean to share.
 #[derive(Parser)]
@@ -180,7 +185,7 @@ fn run(task: Task) -> Result<bool> {
                 }
                 None => _ = std::io::stdin().read_to_string(&mut text)?,
             }
-            message(&here, &text, "TEXT HAS PROBLEMS", "the text")
+            message(&here, &text, false)
         }
         Task::Setup {
             folders,
@@ -260,7 +265,7 @@ fn run(task: Task) -> Result<bool> {
                 .split("------------------------ >8 ------------------------")
                 .next()
                 .unwrap_or_default();
-            message(&here, text, "COMMIT STOPPED", "the commit message")
+            message(&here, text, true)
         }
         Task::Hook {
             hook: Hook::PrePush { remote, url },
@@ -276,24 +281,55 @@ fn origin(repo: &Repo) -> Option<String> {
     repo.ask(&["remote", "get-url", "origin"])
 }
 
-fn message(repo: &Repo, text: &str, stopped: &'static str, subject: &str) -> Result<bool> {
+/// Whether Git will leave this line out of the message, as it does with its own notes in the editor.
+fn is_git_note(repo: &Repo, line: &str) -> bool {
+    match repo
+        .ask(&["config", "--get", "core.commentChar"])
+        .as_deref()
+    {
+        None | Some("") => line.starts_with('#'),
+        // Git picks a sign that no line of the message starts with.
+        Some("auto") => line.starts_with(|c: char| "#;@!$%^&|:".contains(c)),
+        Some(sign) => line.starts_with(sign),
+    }
+}
+
+/// Checks a message about to be committed, or other loose text.
+fn message(repo: &Repo, text: &str, commit: bool) -> Result<bool> {
     let personal = config::personal()?;
-    let project = repo.top().map_or_else(
-        |_| Ok(config::Project::default()),
-        |top| config::project(&top),
-    )?;
+    let top = repo.top().ok();
+    let project = top
+        .as_deref()
+        .map_or_else(|| Ok(config::Project::default()), config::project)?;
     let policy = scan::policy(&personal, &project, origin(repo).as_deref());
-    let report = scan::text(text, &policy, &personal)?;
-    // Committing should stay quiet unless there is something to say.
-    if stopped != "COMMIT STOPPED" || !report.findings.is_empty() {
+    let mut report = scan::text(text, &policy, &personal)?;
+    if commit {
+        scan::text_emails(text, &personal, |line| is_git_note(repo, line), &mut report)?;
+    }
+    let folder = top.as_deref().unwrap_or(Path::new("."));
+    scan::text_secrets(folder, text, &mut report);
+    report
+        .findings
+        .retain(|f| !project.allow.iter().any(|a| a.id == f.id));
+    // Committing should stay quiet unless there is something to say. A push checks the same again,
+    // and says when secrets could not be checked.
+    if !commit || !report.findings.is_empty() {
         eprint!(
             "{}",
             report::write(
                 &report,
                 &Wording {
-                    stopped,
-                    subject: subject.into(),
-                    can_amend: true,
+                    stopped: if commit {
+                        "COMMIT STOPPED"
+                    } else {
+                        "TEXT HAS PROBLEMS"
+                    },
+                    subject: if commit {
+                        "the commit message".into()
+                    } else {
+                        "the text".into()
+                    },
+                    fix: if commit { Fix::Message } else { Fix::Text },
                     list: None
                 }
             )
@@ -307,7 +343,7 @@ fn look_inside(files: &[PathBuf], list: bool) -> Result<bool> {
     let wording = Wording {
         stopped: "FOUND",
         subject: report::count(looked, "file"),
-        can_amend: true,
+        fix: Fix::Files,
         list: (!list).then_some("lastlook file --list <files>"),
     };
     eprint!("{}", report::write(&report, &wording));
@@ -324,7 +360,7 @@ fn check(repo: &Repo, all: bool, list: bool) -> Result<bool> {
     look(None, repo, &range, url.as_deref(), |commits| Wording {
         stopped: "FOUND",
         subject: report::commits(commits, if all { "" } else { "unpushed " }),
-        can_amend: !all,
+        fix: if all { Fix::Published } else { Fix::Commits },
         list: match (list, all) {
             (true, _) => None,
             (false, true) => Some("lastlook check --all --list"),
@@ -385,7 +421,7 @@ fn pre_push(repo: &Repo, remote: &str, url: &str) -> Result<bool> {
     look(Some(remote), repo, &range, Some(url), |commits| Wording {
         stopped: "PUSH STOPPED",
         subject: report::commits(commits, "new "),
-        can_amend: true,
+        fix: Fix::Commits,
         list: Some("lastlook check --list"),
     })
 }

@@ -885,7 +885,7 @@ impl SecretBatch {
         };
         let mut exceptions = None;
         let mut seen = std::collections::HashSet::new();
-        for mut leak in secrets::stdin(top, self.input.as_bytes())? {
+        for mut leak in secrets::stdin(top, self.input.as_bytes(), secrets::SHORT)? {
             let end = self
                 .items
                 .partition_point(|(start, _, _)| *start <= leak.start_line);

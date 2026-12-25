@@ -17,8 +17,15 @@ pub struct Leak {
     pub rule: String,
     pub file: String,
     pub start_line: u64,
+    #[serde(default)]
+    pub end_line: u64,
     pub commit: String,
 }
+
+/// How long to wait where someone is waiting too: for a commit, or for one tool call.
+pub const SHORT: Duration = Duration::from_secs(3);
+/// How long the messages of a whole push may take. One push can hold a very long history.
+pub const LONG: Duration = Duration::from_secs(60);
 
 /// Programs that were already open when winget installed gitleaks do not have it in their PATH yet.
 fn program() -> PathBuf {
@@ -98,12 +105,37 @@ fn parse(bytes: &[u8]) -> Result<Vec<Leak>, String> {
 
 /// Keep both pipes moving while the parent enforces a deadline, even if the
 /// scanner stops reading. Diagnostics can include input, so discard them.
-pub fn stdin(top: &Path, input: &[u8]) -> Result<Vec<Leak>, String> {
-    run(
-        scanner(&program(), top, "stdin"),
-        input,
-        Duration::from_secs(3),
-    )
+pub fn stdin(top: &Path, input: &[u8], limit: Duration) -> Result<Vec<Leak>, String> {
+    run(scanner(&program(), top, "stdin"), input, limit)
+}
+
+/// Checks many texts in one call, because starting gitleaks is what takes time. Says which text
+/// each leak is in, and counts lines from the start of that text.
+pub fn in_texts(top: &Path, texts: &[&str], limit: Duration) -> Result<Vec<(usize, Leak)>, String> {
+    let mut input = String::new();
+    let mut starts = vec![];
+    let mut line = 1;
+    for text in texts {
+        starts.push(line);
+        input.push_str(text);
+        input.push_str("\n\n");
+        line += text.matches('\n').count() as u64 + 2;
+    }
+    if input.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    stdin(top, input.as_bytes(), limit)?
+        .into_iter()
+        .map(|mut leak| {
+            let after = starts.partition_point(|start| *start <= leak.start_line);
+            let index = after
+                .checked_sub(1)
+                .ok_or("gitleaks gave an invalid line number")?;
+            leak.end_line = leak.end_line.max(leak.start_line) - (starts[index] - 1);
+            leak.start_line -= starts[index] - 1;
+            Ok((index, leak))
+        })
+        .collect()
 }
 
 fn run(mut command: Command, input: &[u8], timeout: Duration) -> Result<Vec<Leak>, String> {
@@ -252,6 +284,7 @@ mod tests {
             rule: "github-pat".into(),
             file: "@octokit/auth-token/README.md".into(),
             start_line: 1,
+            end_line: 1,
             commit: String::new(),
         };
         assert!(exceptions.allows(&leak));
