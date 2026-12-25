@@ -195,6 +195,22 @@ With `require`, credits are welcome and you get a reminder when none of the new 
 
 See the [roadmap](ROADMAP.md).
 
+## How well it works on our test set
+
+We wrote 163 made-up cases: 92 that should stop or warn, and 71 that should stay quiet. With gitleaks
+installed, LastLook gave the right finding in **91 of 92**, and **0 false alarms in 71**.
+
+The one it missed: `Co-authored-by: Gemini <noreply@google.com>`. Gemini is also a person's name, so
+LastLook wants more proof, such as "Gemini CLI".
+
+These are our own examples, so this is not a promise about real use. Not covered yet: photos straight
+from a real phone, files attached with `gh release`, and the tools that let an AI assistant use GitHub
+directly. Run it yourself (without gitleaks, the 21 cases about keys say `not tested here`):
+
+```sh
+cargo test --test labelled -- --nocapture
+```
+
 ## Similar tools
 
 - [Push Guard](https://github.com/Dragon-Lady/push-guard) also stops pushes that contain secrets or your
