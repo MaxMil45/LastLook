@@ -8,7 +8,7 @@ use crate::{
     git::{Change, Commit, Range, Repo},
     names::Names,
     paths::{Hit, Matcher},
-    pdfs, photos, secrets,
+    pdfs, photos, private, secrets,
 };
 use anyhow::Result;
 use std::{collections::HashSet, fs, path::PathBuf};
@@ -18,6 +18,7 @@ pub enum Kind {
     Credit,
     Path,
     Name,
+    File,
     Email,
     Secret,
     Photo,
@@ -274,7 +275,7 @@ impl Scan<'_> {
         let mut named = Named::new(self.personal)?;
         let mut opaque = vec![];
         self.repo.changes(range, |change| match change {
-            Change::Named { commit, file } => named.add(commit, file, report),
+            Change::Named { commit, file } => named.add(commit, file, file, report),
             // Some PDFs have only plain characters, so Git shows them line by line. Read them whole.
             Change::Added {
                 commit, file, blob, ..
@@ -432,7 +433,7 @@ fn email(emails: &Listed, commit: &str, place: &str, id: String) -> Finding {
 /// Checks the names of files and folders, and mentions each only once.
 struct Named {
     names: Names,
-    seen: HashSet<String>,
+    seen: HashSet<(&'static str, String)>,
 }
 
 impl Named {
@@ -443,26 +444,31 @@ impl Named {
         })
     }
 
-    fn add(&mut self, commit: &str, file: &str, report: &mut Report) {
-        let Some(place) = self.names.find(file) else {
-            return;
-        };
-        if !self.seen.insert(place.into()) {
-            return;
-        }
-        report.findings.push(Finding {
-            kind: Kind::Name,
-            // Many usernames are also ordinary words, so a name on its own proves little.
-            blocks: false,
-            commit: commit.into(),
-            place: place.into(),
-            what: if place == file {
-                "Your username in a file name".into()
+    /// `file` is the name that others will see, and `whole` also says where the file is kept.
+    fn add(&mut self, commit: &str, file: &str, whole: &str, report: &mut Report) {
+        let name = self.names.find(file).map(|place| {
+            let what = if place == file {
+                "Your username in a file name"
             } else {
-                "Your username in a folder name".into()
-            },
-            id: id(&[b"name", place.as_bytes()]),
+                "Your username in a folder name"
+            };
+            (Kind::Name, "name", what, place)
         });
+        let private = private::find(whole).map(|(what, place)| (Kind::File, "file", what, place));
+        for (kind, mark, what, place) in name.into_iter().chain(private) {
+            if self.seen.insert((what, place.into())) {
+                report.findings.push(Finding {
+                    kind,
+                    // Many usernames are also ordinary words, and some projects share these files on
+                    // purpose, so a name on its own proves little.
+                    blocks: false,
+                    commit: commit.into(),
+                    place: place.into(),
+                    what: what.into(),
+                    id: id(&[mark.as_bytes(), place.as_bytes()]),
+                });
+            }
+        }
     }
 }
 
@@ -591,7 +597,7 @@ pub fn files(given: &[PathBuf], personal: &Personal) -> Result<(usize, Report)> 
                 continue;
             }
         };
-        names.add("", &sent, &mut report);
+        names.add("", &sent, &name.replace('\\', "/"), &mut report);
         if size > MOST {
             report.unchecked.push(format!("{name} (over 200 MB)"));
             continue;

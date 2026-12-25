@@ -547,3 +547,13 @@ fn the_name_of_a_file_is_checked_but_not_where_it_is_kept() {
     assert_eq!(text.matches("username in a folder name").count(), 1);
     assert!(!text.contains("username in a file name"), "{text}");
 }
+
+#[test]
+fn a_private_file_is_known_by_the_folder_it_is_in() {
+    let desk = Desk::new();
+    fs::create_dir_all(desk.0.path().join(".codex")).unwrap();
+    let text = desk.passes(".codex/auth.json", b"{}");
+    assert!(text.contains("AI assistant sign-in"), "{text}");
+    assert!(desk.passes("auth.json", b"{}").contains("found nothing"));
+    assert!(desk.passes(".env", b"A=1").contains("Warnings:"));
+}

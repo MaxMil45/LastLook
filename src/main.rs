@@ -10,6 +10,7 @@ mod names;
 mod paths;
 mod pdfs;
 mod photos;
+mod private;
 mod published;
 mod report;
 mod right_click;
