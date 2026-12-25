@@ -675,3 +675,148 @@ fn setup_offers_a_private_address_before_changing_anything() {
     let email = w.git(&["config", "--global", "user.email"]);
     assert_eq!(email.trim(), "zofia@example.com");
 }
+
+#[test]
+fn a_username_in_a_file_or_folder_name_gives_a_warning() {
+    let w = World::new("");
+    let commit = |names: &[&str]| {
+        for name in names {
+            fs::create_dir_all(w.repo.join(name).parent().unwrap()).unwrap();
+            w.write(name, "");
+        }
+        w.git(&["add", "-A"]);
+        w.git(&["commit", "-qm", "names"]);
+    };
+    commit(&[
+        "C--Users-zofia--claude/a.txt",
+        "C--Users-zofia--claude/deep/b.txt",
+        "notes/Zofia_plan.md",
+    ]);
+    let text = w.accepted();
+    let line = |what: &str| {
+        let lines: Vec<_> = text.lines().filter(|l| l.contains(what)).collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        lines[0].to_string()
+    };
+    // One entry for the whole folder.
+    assert!(line("username in a folder name").ends_with("C--Users-zofia--claude"));
+    assert!(line("username in a file name").ends_with("notes/Zofia_plan.md"));
+
+    // The name is already published, so a change to the file says nothing new.
+    w.commit("notes/Zofia_plan.md", "more", "change");
+    assert!(w.accepted().contains("found nothing"));
+    w.git(&["mv", "notes/Zofia_plan.md", "notes/zofia.txt"]);
+    w.git(&["commit", "-qm", "rename"]);
+    let text = w.accepted();
+    assert!(text.contains("notes/zofia.txt"), "{text}");
+    let id = text.split("id ").nth(1).unwrap();
+    let id = id.split_whitespace().next().unwrap();
+    assert!(w.lastlook(&["allow", id, "--reason", "example"]).0);
+    let (_, text) = w.lastlook(&["check", "--all"]);
+    assert!(!text.contains("zofia.txt"), "{text}");
+
+    // Parts of longer words, and folders of someone else.
+    commit(&["zofias.txt", "zofia2/a", "Zofiapol.md", "zofia.other/a"]);
+    let text = w.accepted();
+    assert!(text.contains("found nothing"), "{text}");
+}
+
+#[test]
+fn short_and_common_usernames_are_not_looked_for_in_names() {
+    let w = World::new("usernames = [\"max\", \"user\", \"test\"]\n");
+    fs::create_dir(w.repo.join("test")).unwrap();
+    for name in ["max.js", "max-width.css", "user.rs", "test/a.rs"] {
+        w.write(name, "");
+    }
+    w.git(&["add", "-A"]);
+    w.git(&["commit", "-qm", "names"]);
+    let text = w.accepted();
+    assert!(text.contains("found nothing"), "{text}");
+}
+
+#[test]
+fn a_personal_email_inside_a_file_is_found() {
+    let start = || {
+        let w = World::new("emails = [\"Zofia@example.com\"]\n");
+        w.git(&["config", "user.email", "1+zofia@users.noreply.github.com"]);
+        w
+    };
+    let utf16: Vec<u8> = "\u{feff}one\r\nzofia@example.com\r\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    for (name, content, place) in [
+        (
+            "a.md",
+            "one\nAsk ZOFIA@example.com.\n".as_bytes(),
+            "a.md line 2",
+        ),
+        (
+            "a.html",
+            b"<a href=\"mailto:zofia@example.com\">",
+            "a.html line 1",
+        ),
+        ("a.txt", b"?to=zofia%40example.com&", "a.txt line 1"),
+        ("b.txt", &utf16, "b.txt line 2"),
+        (
+            "a.sqlite",
+            b"SQLite\0\0/zofia@example.com\0",
+            "inside a.sqlite",
+        ),
+        (
+            "b.sqlite",
+            b"SQLite\0Azofia@example.com\0",
+            "inside b.sqlite",
+        ),
+    ] {
+        let w = start();
+        w.commit(name, content, "a");
+        let text = w.accepted();
+        assert!(text.contains("Your personal email  "), "{name}: {text}");
+        assert!(text.contains(place), "{name}: {text}");
+        assert!(!text.to_lowercase().contains("zofia@example"), "{text}");
+    }
+    let w = start();
+    for (name, content) in [
+        (
+            "a.txt",
+            "1+zofia@users.noreply.github.com noreply@example.com",
+        ),
+        ("b.txt", "annazofia@example.com anna.zofia@example.com"),
+        ("c.txt", "zofia@example.com.au zofia@example.community"),
+        ("d.txt", "zofia at example.com, zofia, @example.com"),
+        ("LICENSE", "Copyright 2024 Zofia <zofia@example.com>"),
+        (
+            "LICENSE-MIT.txt",
+            "Copyright 2024 Zofia <zofia@example.com>",
+        ),
+        ("AUTHORS", "Zofia <zofia@example.com>"),
+        ("package.json", r#"{"author": "Zofia <zofia@example.com>"}"#),
+        ("Cargo.toml", r#"authors = ["Zofia <zofia@example.com>"]"#),
+        ("thing.gemspec", r#"s.email = "zofia@example.com""#),
+        ("package-lock.json", r#"{"email": "zofia@example.com"}"#),
+        ("a.lock", "zofia@example.com"),
+    ] {
+        w.write(name, content);
+    }
+    w.git(&["add", "-A"]);
+    w.git(&["commit", "-qm", "quiet"]);
+    let text = w.accepted();
+    assert!(text.contains("found nothing"), "{text}");
+}
+
+#[test]
+fn the_email_setting_also_decides_about_files() {
+    for (level, stops) in [("block", true), ("off", false)] {
+        let w = World::new(&format!(
+            "emails = [\"zofia@example.com\"]\nemail = \"{level}\"\n"
+        ));
+        w.git(&["config", "user.email", "1+zofia@users.noreply.github.com"]);
+        w.commit("a.md", "zofia@example.com", "a");
+        if stops {
+            w.refused("a.md line 1");
+        } else {
+            assert!(w.accepted().contains("found nothing"));
+        }
+    }
+}

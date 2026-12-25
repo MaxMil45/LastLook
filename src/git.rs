@@ -40,6 +40,8 @@ impl Range {
 }
 
 pub enum Change<'a> {
+    /// A file that has this name for the first time, because it is new or was renamed.
+    Named { commit: &'a str, file: &'a str },
     Added {
         commit: &'a str,
         file: &'a str,
@@ -314,6 +316,7 @@ impl Repo {
                 "log",
                 "--stdin",
                 "--format=%x01%H",
+                "--raw",
                 "--patch",
                 "--cc",
                 "--unified=0",
@@ -362,6 +365,13 @@ impl Repo {
                 }
             } else if let Some(sha) = line.strip_prefix(b"\x01") {
                 commit = String::from_utf8_lossy(sha).into_owned();
+            } else if line.starts_with(b":") {
+                if let Some(name) = new_name(&line) {
+                    each(Change::Named {
+                        commit: &commit,
+                        file: &name,
+                    });
+                }
             } else if let Some(name) = line.strip_prefix(b"+++ ") {
                 file = file_name(name);
             } else if line.starts_with(b"@@") {
@@ -401,6 +411,17 @@ fn file_name(raw: &[u8]) -> String {
     let name = String::from_utf8_lossy(raw);
     let name = name.trim_end_matches('\t').trim_matches('"');
     name.strip_prefix("b/").unwrap_or(name).to_string()
+}
+
+/// Reads a line such as `:100644 100644 1a2b 3c4d R090<tab>old<tab>new`. A merge has a letter for
+/// each parent, and the name is only new when none of them had it.
+fn new_name(line: &[u8]) -> Option<String> {
+    let mut parts = line.split(|b| *b == b'\t');
+    let status = parts.next()?.rsplit(|b| *b == b' ').next()?;
+    let mut letters = status.iter().filter(|b| b.is_ascii_alphabetic());
+    letters
+        .all(|b| b"ACR".contains(b))
+        .then(|| parts.next_back().map(file_name))?
 }
 
 /// Counts down the lines of one hunk, so file content can never be mistaken for a header.

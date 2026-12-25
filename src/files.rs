@@ -1,6 +1,6 @@
 //! Checks inside photos and documents, wherever they come from.
 
-use crate::{documents, paths::Matcher, pdfs, photos};
+use crate::{documents, email::Listed, paths::Matcher, pdfs, photos};
 use anyhow::{Context, Error, Result, bail};
 use std::{
     fs,
@@ -21,7 +21,11 @@ pub struct Hidden {
 
 /// What was found, and the reason when not everything could be read. `None` means this is not a kind
 /// of file LastLook can look inside.
-pub fn inspect(content: &[u8], paths: &Matcher) -> Option<(Vec<Hidden>, Option<Error>)> {
+pub fn inspect(
+    content: &[u8],
+    paths: &Matcher,
+    emails: &Listed,
+) -> Option<(Vec<Hidden>, Option<Error>)> {
     let whole = |result: Result<_>| match result {
         Ok(found) => (found, None),
         Err(reason) => (vec![], Some(reason)),
@@ -29,9 +33,9 @@ pub fn inspect(content: &[u8], paths: &Matcher) -> Option<(Vec<Hidden>, Option<E
     if photos::is_photo(content) {
         Some(whole(photos::inspect(content)))
     } else if documents::is_document(content) {
-        Some(whole(documents::inspect(content, paths)))
+        Some(whole(documents::inspect(content, paths, emails)))
     } else if pdfs::is_pdf(content) {
-        Some(pdfs::inspect(content, paths))
+        Some(pdfs::inspect(content, paths, emails))
     } else {
         None
     }

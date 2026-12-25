@@ -1,6 +1,7 @@
 //! Finds what is easy to miss in Word, PowerPoint and Excel files.
 
 use crate::{
+    email::{self, Listed},
     files::{Hidden, Weight},
     paths::{Hit, Matcher},
     photos,
@@ -25,7 +26,7 @@ pub fn is_document(content: &[u8]) -> bool {
         })
 }
 
-pub fn inspect(content: &[u8], paths: &Matcher) -> Result<Vec<Hidden>> {
+pub fn inspect(content: &[u8], paths: &Matcher, emails: &Listed) -> Result<Vec<Hidden>> {
     let mut zip = ZipArchive::new(Cursor::new(content)).context("it is damaged")?;
     let mut found: Vec<Hidden> = vec![];
     let mut add = |what, weight| {
@@ -61,6 +62,9 @@ pub fn inspect(content: &[u8], paths: &Matcher) -> Result<Vec<Hidden>> {
             Some(Hit::Sure) => add("Your username in a path", Weight::Stops),
             Some(Hit::Unsure) => add("Maybe your username in a path", Weight::Warns),
             None => {}
+        }
+        if emails.find(xml.as_bytes()) {
+            add(email::FOUND, emails.weight);
         }
         let seen = read(&xml, &name)?;
         for (present, what, weight) in [

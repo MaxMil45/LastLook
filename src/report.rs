@@ -94,7 +94,8 @@ pub fn write(report: &Report, wording: &Wording) -> String {
     let (emails, others): (Vec<_>, Vec<_>) = report
         .findings
         .iter()
-        .partition(|f| f.kind == Kind::Email && !f.blocks && !f.commit.is_empty());
+        // An address inside a file has a place. The one Git puts in the commit itself does not.
+        .partition(|f| f.kind == Kind::Email && !f.blocks && f.place.is_empty());
     let (mut stops, warnings): (Vec<_>, Vec<_>) = others.into_iter().partition(|f| f.blocks);
     // The most urgent come first.
     stops.sort_by_key(|f| f.kind != Kind::Secret);
@@ -155,6 +156,14 @@ fn help(out: &mut String, report: &Report, wording: &Wording, has: &dyn Fn(Kind)
     }
     if has(Kind::Path) {
         tips.push("Path: use an example name instead, such as C:\\Users\\you.");
+    }
+    if has(Kind::Name) {
+        tips.push("Name: rename the file or folder, or leave it out.");
+    }
+    if has(Kind::Email) {
+        tips.push(
+            "Email: use an address you do not mind sharing, or you@example.com in an example.",
+        );
     }
     if has(Kind::Secret) {
         tips.push(

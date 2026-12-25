@@ -1,6 +1,7 @@
 //! Finds what is easy to miss in PDFs.
 
 use crate::{
+    email::{self, Listed},
     files::{Hidden, Weight},
     paths::{Hit, Matcher},
     photos,
@@ -45,9 +46,10 @@ pub fn is_pdf(content: &[u8]) -> bool {
 }
 
 /// Everything found, and what went wrong when part of the file could not be read.
-pub fn inspect(content: &[u8], paths: &Matcher) -> (Vec<Hidden>, Option<Error>) {
+pub fn inspect(content: &[u8], paths: &Matcher, emails: &Listed) -> (Vec<Hidden>, Option<Error>) {
     let mut look = Look {
         paths,
+        emails,
         found: vec![],
         left: MOST,
     };
@@ -59,6 +61,7 @@ pub fn inspect(content: &[u8], paths: &Matcher) -> (Vec<Hidden>, Option<Error>) 
 
 struct Look<'a> {
     paths: &'a Matcher,
+    emails: &'a Listed,
     found: Vec<Hidden>,
     /// How much more may be unpacked.
     left: usize,
@@ -76,6 +79,9 @@ impl Look<'_> {
             Some(Hit::Sure) => self.add("Your username in a path", Weight::Stops),
             Some(Hit::Unsure) => self.add("Maybe your username in a path", Weight::Warns),
             None => {}
+        }
+        if self.emails.find(text) {
+            self.add(email::FOUND, self.emails.weight);
         }
     }
 
