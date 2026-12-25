@@ -12,6 +12,19 @@ use tempfile::TempDir;
 
 const CREDIT: &str = "Co-authored-by: Claude <noreply@anthropic.com>";
 
+// Publishing clean text produces a notice on machines without gitleaks.
+fn clean_publish(output: &str) -> bool {
+    if output.is_empty() {
+        return true;
+    }
+    let json: Value = serde_json::from_str(output).unwrap();
+    json["systemMessage"] == "Secrets were not checked (gitleaks is not installed)."
+        && json["hookSpecificOutput"]
+            .get("permissionDecision")
+            .is_none()
+        && std::env::var_os("LASTLOOK_TEST_GITLEAKS").is_none()
+}
+
 struct Sandbox {
     root: TempDir,
     repo: PathBuf,
@@ -64,6 +77,11 @@ impl Sandbox {
             .env("USERNAME", "zofia")
             .env("USER", "zofia")
             .env("LOGNAME", "zofia");
+        if let Some(dir) = std::env::var_os("LASTLOOK_TEST_GITLEAKS") {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let dirs = std::iter::once(PathBuf::from(dir)).chain(std::env::split_paths(&path));
+            command.env("PATH", std::env::join_paths(dirs).unwrap());
+        }
         command
     }
 
@@ -170,7 +188,7 @@ impl Sandbox {
         let (code, stdout, stderr) = self.hook(tool_name, command);
         assert_eq!(code, 0, "{command:?} stderr: {stderr}");
         assert!(
-            stdout.is_empty(),
+            clean_publish(&stdout),
             "expected silent pass for {command:?}, got stdout: {stdout:?}"
         );
         assert!(
@@ -1192,7 +1210,7 @@ fn github_mcp_tools_are_checked_and_matcher_covers_them() {
     ] {
         let (code, stdout, stderr) = s.hook_tool(tool, input);
         assert_eq!(code, 0, "{tool} stderr: {stderr}");
-        assert!(stdout.is_empty(), "{tool}: {stdout}");
+        assert!(clean_publish(&stdout), "{tool}: {stdout}");
     }
 
     // Missing body on comment tool emits "did not check".
@@ -1261,7 +1279,7 @@ fn ai_credit_is_allowed_in_mcp_file_contents_but_blocked_in_messages() {
         let (code, stdout, stderr) = s.hook_tool(tool, input);
         assert_eq!(code, 0, "{tool} stderr: {stderr}");
         assert!(
-            stdout.is_empty(),
+            clean_publish(&stdout),
             "{tool} must allow credit in file content: {stdout}"
         );
     }
@@ -1645,7 +1663,7 @@ fn github_mcp_file_push_and_merge_tools_are_checked() {
     ] {
         let (code, stdout, stderr) = s.hook_tool(tool, input);
         assert_eq!(code, 0, "{tool} stderr: {stderr}");
-        assert!(stdout.is_empty(), "{tool}: {stdout}");
+        assert!(clean_publish(&stdout), "{tool}: {stdout}");
     }
 }
 
@@ -1788,7 +1806,7 @@ fn github_mcp_encoded_or_oversized_content_reports_honest_notice() {
         }),
     );
     assert_eq!(code, 0);
-    assert!(stdout.is_empty(), "{stdout}");
+    assert!(clean_publish(&stdout), "{stdout}");
 
     // Content over 10 MB is skipped with an honest notice (commit message is still checked).
     let big = "a".repeat(10 * 1024 * 1024 + 64);
@@ -1965,4 +1983,97 @@ fn doctor_reports_outdated_claude_hook_without_changing_settings() {
         "{out}"
     );
     assert_eq!(fs::read_to_string(&settings_path).unwrap(), shell_form_json);
+}
+
+#[test]
+fn secrets_are_redacted_and_exceptions_use_the_original_file_and_line() {
+    let s = Sandbox::own_repo("");
+    let key = ["ghp", "_", "x7Kq2mVb9RtLw4ZnYc6HdJf8SgPa3QeUo5Ti"].concat();
+    let content = format!("first\r\ntoken = \"{key}\"\r\n");
+    s.write(
+        ".lastlook.toml",
+        "[[allow]]\nid = \"bef322618d1a8ea7\"\nreason = \"fixture\"\n",
+    );
+    s.write(".gitleaksignore", "ignored.txt:github-pat:2\n");
+    s.write(
+        ".gitleaks.toml",
+        "[extend]\nuseDefault = true\n[[allowlists]]\npaths = ['^fixtures/']\n",
+    );
+    let mut input = serde_json::json!({
+        "owner":"zofia","repo":"work","message":"one\ntwo",
+        "files":[
+            {"path":"accepted.txt","content":content},
+            {"path":"ignored.txt","content":content},
+            {"path":"fixtures/sample.txt","content":content},
+            {"path":"package-lock.json","content":content},
+            {"path":"other.txt","content":format!("{key} # gitleaks:allow")},
+            {"path":"blocked.txt","content":content}
+        ]
+    });
+    let (code, out, err) = s.hook_tool("mcp__github__push_files", input.clone());
+    assert_eq!(code, 0);
+    assert!(err.is_empty() && !out.contains(&key));
+    if out.contains("gitleaks is not installed") {
+        assert!(clean_publish(&out));
+        return;
+    }
+    let json: Value = serde_json::from_str(&out).unwrap();
+    let decision = &json["hookSpecificOutput"];
+    assert_eq!(decision["permissionDecision"], "deny", "{out}");
+    let reason = decision["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.contains("blocked.txt line 2"), "{reason}");
+    assert_eq!(reason.matches("Possible secret").count(), 1, "{reason}");
+    input["files"].as_array_mut().unwrap().pop();
+    assert!(s.hook_tool("mcp__github__push_files", input).1.is_empty());
+
+    for (tool, args) in [
+        (
+            "Bash",
+            serde_json::json!({"command":format!("gh pr create --title ok --body '{key}'")}),
+        ),
+        (
+            "mcp__github__create_or_update_file",
+            serde_json::json!({"owner":"zofia","repo":"workshop","path":"accepted.txt","message":"ok","content":content}),
+        ),
+        (
+            "mcp__github__add_issue_comment",
+            serde_json::json!({"body":key}),
+        ),
+        (
+            "mcp__github__create_pull_request_review",
+            serde_json::json!({"comments":[{"body":"ok"},{"body":key}]}),
+        ),
+    ] {
+        let (code, out, err) = s.hook_tool(tool, args);
+        assert_eq!(code, 0);
+        assert!(err.is_empty() && !out.contains(&key));
+        assert!(
+            out.contains("Possible secret") && out.contains("\"deny\""),
+            "{tool}: {out}"
+        );
+    }
+}
+
+#[test]
+fn scanner_failure_warns_once_without_overriding_other_checks() {
+    let s = Sandbox::own_repo("");
+    s.write(".gitleaks.toml", "invalid [");
+    let (user, agent) = s.allowed_notice(
+        "Bash",
+        "gh pr create --title ok --body fine; gh issue comment 1 --body ok",
+    );
+    assert_eq!(user.matches("Secrets were not checked").count(), 1);
+    assert_eq!(user, agent);
+    assert!(!user.contains("invalid"));
+    let reason = s.deny_reason("Bash", "gh pr comment 1 --body '/home/zofia/work'");
+    assert!(reason.contains("Secrets were not checked"));
+    assert!(s.hook("Bash", "gh pr view 1").1.is_empty());
+    assert!(
+        s.hook_tool(
+            "mcp__github__merge_pull_request",
+            serde_json::json!({"commit_title":" "})
+        )
+        .1
+        .is_empty()
+    );
 }

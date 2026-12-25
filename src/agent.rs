@@ -23,6 +23,7 @@ use crate::{
     git::Repo,
     report,
     scan::{self, Finding, Kind},
+    secrets,
     shell::{self, Command, Input, Shell, Word},
 };
 use serde::{Deserialize, Serialize};
@@ -277,6 +278,7 @@ fn evaluate_targets(targets: Vec<GhTarget>, subject: &str) -> Option<String> {
     let mut unchecked: Vec<String> = Vec::new();
     let mut named: Option<scan::Named> = None;
 
+    let mut batch = SecretBatch::default();
     for target in targets {
         unchecked.extend(target.unchecked);
         if target.texts.is_empty() && target.file_paths.is_empty() {
@@ -302,7 +304,9 @@ fn evaluate_targets(targets: Vec<GhTarget>, subject: &str) -> Option<String> {
                 unchecked.push("file names could not be checked".into());
             }
         }
-        let policy = target_policy(&personal, target.cwd.as_deref(), target.repo.as_deref());
+        let (policy, top, project) =
+            target_policy(&personal, target.cwd.as_deref(), target.repo.as_deref());
+        batch.add(top, project, &target.texts);
         for text_item in target.texts {
             let scanned = if text_item.is_file {
                 scan::file_text(&text_item.text, &personal)
@@ -351,11 +355,28 @@ fn evaluate_targets(targets: Vec<GhTarget>, subject: &str) -> Option<String> {
         }
     }
 
+    let failure = batch
+        .check(&mut blocking)
+        .err()
+        .map(|why| format!("Secrets were not checked ({why})."));
     if !blocking.is_empty() {
-        return Some(deny_json(&format_deny(subject, &blocking, &warnings)));
+        blocking.sort_by_key(|f| f.kind != Kind::Secret);
+        let mut reason = format_deny(subject, &blocking, &warnings);
+        if let Some(message) = failure {
+            reason.push('\n');
+            reason.push_str(&message);
+        }
+        return Some(deny_json(&reason));
     }
-    if !warnings.is_empty() || !unchecked.is_empty() {
-        return Some(notice_json(&format_notice(subject, &warnings, &unchecked)));
+    if !warnings.is_empty() || !unchecked.is_empty() || failure.is_some() {
+        let mut message = format_notice(subject, &warnings, &unchecked);
+        if let Some(reason) = failure {
+            if !message.is_empty() {
+                message.push(' ');
+            }
+            message.push_str(&reason);
+        }
+        return Some(notice_json(&message));
     }
     None
 }
@@ -736,35 +757,117 @@ fn target_policy(
     personal: &config::Personal,
     cwd: Option<&Path>,
     repo_flag: Option<&str>,
-) -> scan::Policy {
-    let dir = cwd.unwrap_or_else(|| Path::new("."));
-    let local_repo = Repo::at(dir);
-    let local_origin = local_repo.ask(&["remote", "get-url", "origin"]);
+) -> (scan::Policy, Option<PathBuf>, config::Project) {
+    let local_repo = Repo::at(cwd.unwrap_or_else(|| Path::new(".")));
+    let origin = local_repo.ask(&["remote", "get-url", "origin"]);
+    let explicit = repo_flag.map(normalize_repo_url);
+    // Never grant exceptions from a different checkout, even for a repo
+    // whose name is a prefix of the local one.
+    let local = explicit.as_ref().is_none_or(|url| {
+        origin.as_ref().is_some_and(|o| {
+            let canonical = |v: &str| {
+                v.trim_end_matches('/')
+                    .trim_end_matches(".git")
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .trim_start_matches("ssh://")
+                    .trim_start_matches("git@")
+                    .replace(':', "/")
+                    .to_lowercase()
+            };
+            canonical(o) == canonical(url)
+        })
+    });
+    let top = local.then(|| local_repo.top().ok()).flatten();
+    let project = top
+        .as_deref()
+        .and_then(|p| config::project(p).ok())
+        .unwrap_or_default();
+    let policy = scan::policy(personal, &project, explicit.or(origin).as_deref());
+    (policy, top, project)
+}
 
-    let (project, url) = if let Some(explicit) = repo_flag {
-        let url = normalize_repo_url(explicit);
-        let same_as_local = local_origin
-            .as_deref()
-            .is_some_and(|o| o.to_lowercase().contains(&explicit.to_lowercase()));
-        let project = if same_as_local {
-            local_repo
-                .top()
-                .ok()
-                .and_then(|top| config::project(&top).ok())
-                .unwrap_or_default()
-        } else {
-            config::Project::default()
+#[derive(Default)]
+struct SecretBatch {
+    input: String,
+    items: Vec<(u64, String, Option<String>)>,
+    top: Option<PathBuf>,
+    project: config::Project,
+    lines: u64,
+}
+
+impl SecretBatch {
+    fn add(&mut self, top: Option<PathBuf>, project: config::Project, texts: &[TextItem]) {
+        let mut texts = texts
+            .iter()
+            .filter(|t| !t.text.trim().is_empty())
+            .peekable();
+        if texts.peek().is_none() {
+            return;
+        }
+        if self.items.is_empty() {
+            self.top = top;
+            self.project = project;
+        } else if self.top != top {
+            // One shell call can publish to multiple repositories.
+            self.top = None;
+            self.project = config::Project::default();
+        }
+        for item in texts {
+            self.items
+                .push((self.lines + 1, item.label.clone(), item.file.clone()));
+            self.input.push_str(&item.text);
+            self.input.push_str("\n\n");
+            self.lines += item.text.matches('\n').count() as u64 + 2;
+        }
+    }
+
+    fn check(self, blocking: &mut Vec<Finding>) -> Result<(), String> {
+        if self.items.is_empty() {
+            return Ok(());
+        }
+        // Do not load the current directory's ignore rules for a foreign repo.
+        let empty;
+        let top = match self.top.as_deref() {
+            Some(top) => top,
+            None => {
+                empty = tempfile::tempdir().map_err(|_| "no working directory for gitleaks")?;
+                empty.path()
+            }
         };
-        (project, Some(url))
-    } else {
-        let project = local_repo
-            .top()
-            .ok()
-            .and_then(|top| config::project(&top).ok())
-            .unwrap_or_default();
-        (project, local_origin)
-    };
-    scan::policy(personal, &project, url.as_deref())
+        let mut exceptions = None;
+        let mut seen = std::collections::HashSet::new();
+        for mut leak in secrets::stdin(top, self.input.as_bytes())? {
+            let end = self
+                .items
+                .partition_point(|(start, _, _)| *start <= leak.start_line);
+            let Some((start, label, file)) = self.items[..end].last() else {
+                return Err("gitleaks gave an invalid line number".into());
+            };
+            leak.start_line -= start - 1;
+            leak.file = file.clone().unwrap_or_default();
+            if file.is_some()
+                && exceptions
+                    .get_or_insert_with(|| secrets::FileExceptions::load(top))
+                    .allows(&leak)
+            {
+                continue;
+            }
+            let mut finding = scan::secret(leak);
+            if file.is_none() {
+                finding.place = format!("{label}{}", finding.place);
+            }
+            if !self.project.allow.iter().any(|a| a.id == finding.id)
+                && seen.insert((end, finding.id.clone()))
+            {
+                if file.is_some() {
+                    finding.place.push_str(&format!(", id {}", finding.id));
+                }
+                blocking.push(finding);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn normalize_repo_url(repo: &str) -> String {
@@ -878,6 +981,7 @@ fn fix_hint(kind: Kind) -> &'static str {
         Kind::Credit => {
             "remove the AI credit, unless this project asks for AI help to be credited."
         }
+        Kind::Secret => "take it out. If it was ever shared, also replace it where it was issued.",
         Kind::Path => "use an example name instead, such as C:\\Users\\you.",
         Kind::Email => "use an address you do not mind sharing, or you@example.com in an example.",
         _ => "remove this private detail before publishing.",
