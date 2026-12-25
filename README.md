@@ -35,6 +35,7 @@ It runs by itself each time you `git push`. Your files are never sent anywhere.
 | **AI credit** | `Co-authored-by` lines, "Generated with" footers and commits made as Claude, Copilot, Codex, Cursor and others. Saying "Fix Claude parser" is fine | Stops the push in your own repos, warns in other people's |
 | **File paths** | Home folder paths with **your real username**. Examples such as `C:\Users\alex` are ignored | Stops the push |
 | **File names** | Files and folders with your real username in their name. Usernames of three letters or fewer, and common ones such as `admin`, are left out here | Warns |
+| **Private files** | Files that are rarely meant to be shared: `.env` (not `.env.example`), private keys such as `id_rsa`, and the personal settings, sign-ins and chats that AI assistants save. `CLAUDE.md` and `AGENTS.md` are fine | Warns |
 | **Email** | Commits that use an address you listed as personal, and files with that address inside. Licences, author lists, package details and lock files may contain it | Warns |
 | **Photos** | The location, in JPEG, PNG, WebP, TIFF and HEIC. Also a saved name or camera serial number | Stops for a location, warns for the rest |
 | **Word, Excel, PowerPoint** | Tracked changes, comments, hidden text, your username in a path, and locations in pictures inside. Also author names, hidden sheets or slides, and speaker notes | Stops for the first group, warns for the second |

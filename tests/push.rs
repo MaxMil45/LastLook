@@ -820,3 +820,72 @@ fn the_email_setting_also_decides_about_files() {
         }
     }
 }
+
+#[test]
+fn files_that_are_rarely_meant_to_be_shared_give_a_warning() {
+    let w = World::new("");
+    let commit = |names: &[&str]| {
+        for name in names {
+            fs::create_dir_all(w.repo.join(name).parent().unwrap()).unwrap();
+            w.write(name, "");
+        }
+        w.git(&["add", "-fA"]);
+        w.git(&["commit", "-qm", "files"]);
+    };
+    let private = [
+        ".env",
+        "app/.env.local",
+        ".env.test.local",
+        ".env.production",
+        "keys/id_rsa",
+        "id_ed25519",
+        "work.ppk",
+        ".claude/settings.local.json",
+        "CLAUDE.local.md",
+        "home/.claude/.credentials.json",
+        "home/.codex/auth.json",
+        ".aider.chat.history.md",
+    ];
+    commit(&private);
+    commit(&[
+        "home/.claude/projects/a/1.jsonl",
+        "home/.claude/projects/a/2.jsonl",
+    ]);
+    let (ok, text) = w.lastlook(&["check", "--list"]);
+    assert!(ok, "only a warning: {text}");
+    for name in private.iter().chain(&["home/.claude/projects"]) {
+        let end = format!("  {name}");
+        let found = text.lines().filter(|l| l.ends_with(&end)).count();
+        assert_eq!(found, 1, "{name}: {text}");
+    }
+    let text = w.accepted();
+    assert!(text.contains(".gitignore"), "{text}");
+    w.commit(".env", "A=1", "change");
+    assert!(w.accepted().contains("found nothing"));
+
+    commit(&[
+        ".env.example",
+        ".env.sample",
+        ".env.template",
+        ".env.local.example",
+        ".env.test",
+        ".environment",
+        "env.rs",
+        ".envrc",
+        "id_rsa.pub",
+        "docs/id_rsa.md",
+        "CLAUDE.md",
+        "AGENTS.md",
+        ".claude/settings.json",
+        ".claude/commands/fix.md",
+        ".claude/skills/projects/a.md",
+        ".github/copilot-instructions.md",
+        ".cursor/rules/a.mdc",
+        "src/auth.json",
+        "src/history.jsonl",
+        "projects/a.jsonl",
+        "venv/.env/lib/a.py",
+    ]);
+    let text = w.accepted();
+    assert!(text.contains("found nothing"), "{text}");
+}

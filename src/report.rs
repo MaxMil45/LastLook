@@ -160,6 +160,11 @@ fn help(out: &mut String, report: &Report, wording: &Wording, has: &dyn Fn(Kind)
     if has(Kind::Name) {
         tips.push("Name: rename the file or folder, or leave it out.");
     }
+    if has(Kind::File) {
+        tips.push(
+            "File: take it out and add it to .gitignore. If it held a key or a sign-in, replace that where it was issued.",
+        );
+    }
     if has(Kind::Email) {
         tips.push(
             "Email: use an address you do not mind sharing, or you@example.com in an example.",
