@@ -2369,3 +2369,81 @@ fn t3_code_tools_stay_quiet_or_say_what_was_not_read() {
     assert!(notice(&out).contains("unknown field"), "{out}");
     assert!(!out.contains("zofia"), "{out}");
 }
+
+#[test]
+fn variables_that_cannot_add_options_or_text_are_quiet() {
+    let s = Sandbox::own_repo("");
+    for (tool, command) in [
+        ("Bash", r#"gh api "repos/zofia/work/actions/jobs/$J/logs""#),
+        ("Bash", r#"gh api "repos/zofia/work/pulls/${N}/files""#),
+        (
+            "Bash",
+            r#"gh api repos/zofia/work/commits/"$(git rev-parse HEAD)""#,
+        ),
+        ("Bash", r#"gh api "repos/zofia/work/pulls/$N" --jq "$Q""#),
+        (
+            "Bash",
+            r#"gh api -X DELETE "repos/zofia/work/git/refs/heads/$B""#,
+        ),
+        (
+            "Bash",
+            r#"gh pr merge "https://github.com/zofia/work/pull/$N" --squash"#,
+        ),
+        (
+            "Bash",
+            r#"gh pr comment "https://github.com/zofia/work/pull/$N" --body ok"#,
+        ),
+        ("Bash", r#"gh release edit "v$VERSION" --notes ok"#),
+        (
+            "PowerShell",
+            r#"gh api "repos/zofia/work/actions/jobs/$j/logs""#,
+        ),
+        ("PowerShell", "gh api repos/zofia/work/actions/jobs/$j/logs"),
+        (
+            "PowerShell",
+            "gh pr merge https://github.com/zofia/work/pull/$n --squash",
+        ),
+    ] {
+        s.allowed_silent(tool, command);
+    }
+}
+
+#[test]
+fn variables_that_could_add_options_or_text_keep_the_notice() {
+    let s = Sandbox::own_repo("");
+    for (tool, command) in [
+        // Without quotes, Bash splits the value into several arguments.
+        ("Bash", "gh pr merge $N --squash"),
+        (
+            "Bash",
+            "gh pr merge https://github.com/zofia/work/pull/$N --squash",
+        ),
+        ("Bash", "gh api repos/zofia/work/actions/jobs/$J/logs"),
+        ("Bash", r#"gh api "repos/zofia/work/pulls/$N"$MORE"#),
+        // The whole argument could be `--body=...`.
+        ("Bash", r#"gh pr merge "$N" --squash"#),
+        ("Bash", r#"gh pr merge -"$FLAGS" 5"#),
+        // These become several arguments even inside quotes.
+        ("Bash", r#"gh api "repos/zofia/work/$@""#),
+        ("Bash", r#"gh api "repos/zofia/work/${parts[@]}""#),
+        // Something is sent, and an address can carry text.
+        (
+            "Bash",
+            r#"gh api -X POST "repos/zofia/work/issues/5/labels?name=$L""#,
+        ),
+        ("Bash", r#"gh api -X "$METHOD" "repos/zofia/work/pulls/$N""#),
+        ("Bash", r#"gh api "repos/zofia/work/pulls/$N" $EXTRA"#),
+        (
+            "Bash",
+            r#"gh pr comment "https://github.com/zofia/work/pull/$N" --body "$TEXT""#,
+        ),
+        ("PowerShell", "gh pr merge $n --squash"),
+        // A comma makes a list, and text after a closed quote is a new argument.
+        ("PowerShell", "gh pr merge 5,$n --squash"),
+        ("PowerShell", r#"gh api "repos/zofia/work"$n"#),
+        ("PowerShell", r#"gh api "repos/zofia/work/pulls/$n" @more"#),
+    ] {
+        let (user, _) = s.allowed_notice(tool, command);
+        assert!(user.contains("not check"), "{command}: {user}");
+    }
+}

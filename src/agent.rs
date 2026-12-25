@@ -1674,6 +1674,7 @@ fn record_bash_file_transfer(state: &mut WalkState, prog: &str, args: &[Word]) {
                     .dynamic_from
                     .map(|at| at.saturating_sub("--target-directory=".len())),
                 quoted: w.quoted,
+                splits: w.splits,
             });
             i += 1;
             continue;
@@ -3262,7 +3263,7 @@ fn extract_standard_flags(
             GhAction::GistCreate | GhAction::GistEdit | GhAction::Api => unreachable!(),
         }
 
-        if args[i].is_dynamic() {
+        if args[i].is_dynamic() && !args[i].stays_one_argument() {
             target.unchecked.push(
                 "an argument uses a shell variable, splat or command substitution, which LastLook does not expand"
                     .into(),
@@ -3403,8 +3404,10 @@ fn extract_api(
 ) -> bool {
     let bools = GhAction::Api.bool_short_flags();
     let mut method: Option<String> = None;
+    let mut method_is_dynamic = false;
     let mut has_input = false;
     let mut has_dynamic_arg = false;
+    let mut has_dynamic_address = false;
     let mut fields: Vec<(String, bool, Option<FlagValue<'_>>)> = Vec::new();
     let mut input_files: Vec<(String, Option<FlagValue<'_>>)> = Vec::new();
 
@@ -3414,10 +3417,9 @@ fn extract_api(
             break;
         }
         if let Some((_, val)) = take_flag_value(args, &mut i, &["--method"], Some('X'), bools) {
-            if let Some(v) = val
-                && !v.dynamic
-            {
-                method = Some(v.text.to_string());
+            if let Some(v) = val {
+                method_is_dynamic = v.dynamic;
+                method = (!v.dynamic).then(|| v.text.to_string());
             }
             continue;
         }
@@ -3435,7 +3437,27 @@ fn extract_api(
             input_files.push((flag, val));
             continue;
         }
-        if args[i].is_dynamic() {
+        // These only choose how the request is made or how the answer is shown.
+        let from = i;
+        if skip_non_text_flag(
+            state.shell,
+            args,
+            &mut i,
+            bools,
+            &[
+                (&["--jq"], Some('q')),
+                (&["--template"], Some('t')),
+                (&["--header"], Some('H')),
+                (&["--preview"], Some('p')),
+                (&["--hostname", "--cache"], None),
+            ],
+        ) {
+            has_dynamic_arg |= args[from..i].iter().any(|w| w.splits);
+            continue;
+        }
+        if args[i].stays_one_argument() {
+            has_dynamic_address = true;
+        } else if args[i].is_dynamic() {
             has_dynamic_arg = true;
         } else if target.repo.is_none()
             && !args[i].text.starts_with('-')
@@ -3454,7 +3476,12 @@ fn extract_api(
     }
 
     if !has_input && fields.is_empty() {
-        if has_dynamic_arg
+        // Without a body, an address can only carry text in a request that changes something.
+        let changes = method_is_dynamic
+            || method
+                .as_deref()
+                .is_some_and(|m| !m.eq_ignore_ascii_case("DELETE"));
+        if (has_dynamic_arg || (has_dynamic_address && changes))
             && !method
                 .as_deref()
                 .is_some_and(|m| m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD"))

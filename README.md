@@ -173,7 +173,8 @@ With `require`, credits are welcome and you get a reminder when none of the new 
   commands and GitHub MCP PR, issue, comment, review, file-push/delete (`create_or_update_file`,
   `push_files`, `delete_file`) and merge (`merge_pull_request`, `enable_pull_request_auto_merge`)
   tools from Claude Code before they run (it cannot expand shell variables, command substitutions,
-  `xargs` arguments, PowerShell splatting or scripts that call `gh`, and says so when it sees them;
+  `xargs` arguments, PowerShell splatting or scripts that call `gh`, and says so when it sees them,
+  unless the unknown part can only be the end of a name or address, as in `gh api "repos/me/app/pulls/$N"`;
   encoded file contents and content over 10 MB, or hook inputs over 16 MB, are reported as not
   checked). Gist writes and the smaller issue and review edits are covered too. Reading tools stay quiet.
 - It cannot look inside videos, older `.doc` files or files with a password. In a push it searches them
