@@ -381,17 +381,22 @@ fn add_path(
     report: &mut Report,
 ) {
     if let Some(hit) = paths.find(text) {
-        report.findings.push(Finding {
-            kind: Kind::Path,
-            blocks: hit == Hit::Sure,
-            commit: commit.into(),
-            place: place.into(),
-            what: match hit {
-                Hit::Sure => "Your username in a path".into(),
-                Hit::Unsure => "Maybe your username in a path".into(),
-            },
-            id: id(&[b"path", file.as_bytes(), text.trim_ascii()]),
-        });
+        let id = id(&[b"path", file.as_bytes(), text.trim_ascii()]);
+        report.findings.push(path(hit, commit, place, id));
+    }
+}
+
+fn path(hit: Hit, commit: &str, place: &str, id: String) -> Finding {
+    Finding {
+        kind: Kind::Path,
+        blocks: hit == Hit::Sure,
+        commit: commit.into(),
+        place: place.into(),
+        what: match hit {
+            Hit::Sure => "Your username in a path".into(),
+            Hit::Unsure => "Maybe your username in a path".into(),
+        },
+        id,
     }
 }
 
@@ -547,16 +552,21 @@ pub fn files(given: &[PathBuf], personal: &Personal) -> Result<(usize, Report)> 
 
 /// Programs and debug files often contain the folder they were built in, as plain text or UTF-16.
 fn add_binary(paths: &Matcher, commit: &str, file: &str, content: &[u8], report: &mut Report) {
-    let narrow: Vec<u8> = content.iter().copied().filter(|b| *b != 0).collect();
-    let place = format!("inside {file}");
-    let found = report.findings.len();
-    add_path(paths, commit, &place, file, content, report);
-    if report.findings.len() == found {
-        add_path(paths, commit, &place, file, &narrow, report);
-    }
-    // The whole file is not a useful fingerprint, because every rebuild changes it.
-    if let Some(finding) = report.findings.get_mut(found) {
-        finding.id = id(&[b"path", file.as_bytes()]);
+    let narrow = || {
+        content
+            .iter()
+            .copied()
+            .filter(|b| *b != 0)
+            .collect::<Vec<_>>()
+    };
+    let found = paths
+        .find_in_binary(content)
+        .or_else(|| paths.find_in_binary(&narrow()));
+    if let Some(hit) = found {
+        // The whole file is not a useful fingerprint, because every rebuild changes it.
+        let id = id(&[b"path", file.as_bytes()]);
+        let place = format!("inside {file}");
+        report.findings.push(path(hit, commit, &place, id));
     }
 }
 

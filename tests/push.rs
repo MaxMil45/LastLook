@@ -432,6 +432,48 @@ fn utf16_and_binary_files_are_read_too() {
     w.accepted();
 }
 
+/// A database puts the length of each text just before it, and that byte is often a letter.
+#[test]
+fn a_path_in_a_database_is_found_whatever_comes_before_it() {
+    let database = |before: &[u8], text: &str| {
+        [b"SQLite format 3\0\x10\0\0\x03\0", before, text.as_bytes()].concat()
+    };
+    for (before, path) in [
+        (b"\0A".as_slice(), r"C:\Users\zofia\dev"),
+        (b"\0\x1fAproject", r"C:\Users\zofia\dev"),
+        (b"\0A", "C:/Users/zofia/dev"),
+        (b"\0A", "/home/zofia/dev"),
+        (b"\0-", "/Users/zofia/dev"),
+        (b"\0\x1fAproject", "/home/zofia/dev"),
+        (b"\0\x81", "/home/zofia/dev"),
+    ] {
+        let w = World::new("");
+        w.commit("a.sqlite", database(before, path), "database");
+        w.refused("inside a.sqlite");
+    }
+    let w = World::new("");
+    for (number, text) in [
+        r"AC:\Users\zofia.other\dev",
+        r"AC:\Users\zofiab\dev",
+        "https://example.com/home/zofia/dev",
+        "https://example.com/app/home/zofia",
+        "example.com/home/zofia",
+        "localhost:80/home/zofia",
+        "https://example.com/?next=app/home/zofia",
+        "GET:/users/zofia",
+        "zofia wrote this",
+    ]
+    .iter()
+    .enumerate()
+    {
+        w.write(&format!("{number}.sqlite"), database(b"\0\x1f", text));
+    }
+    w.git(&["add", "-A"]);
+    w.git(&["commit", "-qm", "databases"]);
+    let text = w.accepted();
+    assert!(text.contains("found nothing in 1 new commit."), "{text}");
+}
+
 #[test]
 fn very_large_files_are_reported_as_skipped() {
     let w = World::new("");
