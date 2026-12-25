@@ -197,19 +197,15 @@ See the [roadmap](ROADMAP.md).
 
 ## How well it works on our test set
 
-We keep a made-up test set in `tests/labelled.rs` covering what this README claims to find,
-paired with hard look-alikes (such as `example.com` and noreply addresses, placeholder keys,
-hashes, UUIDs, version numbers, `/home/user`, lock files, and ordinary words that are also names).
-
-First run (with gitleaks installed): **found 53 of 54; 0 false alarms in 54** (1 miss: a personal
-email passed to `lastlook text` was not flagged). After fixing `lastlook text` to check personal
-emails: **found 54 of 54; 0 false alarms in 54**.
-
-These cases were made up by us, so these numbers are **not** a promise about real-world use.
-On machines without gitleaks (including GitHub Actions), the 14 secret cases report
-`not tested here` instead of passing silently.
-
-To rerun:
+In `tests/labelled.rs` (162 cases: 92 should stop or warn, 70 should stay quiet), with gitleaks
+installed: **found 90 of 92 with the right finding and strength; 2 misses, 0 false alarms in 70**.
+Known misses: `Co-authored-by: Gemini <noreply@google.com>` is not flagged as AI credit (bare
+"Gemini" is not treated as an AI tool without a bot address or qualifier), and a minimal HEIC
+fixture containing XMP GPS data was reported as unreadable instead of flagging the location.
+This set does not yet cover GitHub MCP or T3 Code hook tools, `gh release` attachments,
+`gh` behind `while`/`until`/`sudo`/`winpty`/`stdbuf`, or a full camera-produced HEIC file.
+These cases are made up by us, so they are not a promise about real use.
+Without gitleaks, the 21 secret cases report `not tested here`.
 
 ```sh
 cargo test --test labelled -- --nocapture

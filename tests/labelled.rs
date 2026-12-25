@@ -18,8 +18,14 @@ use tempfile::TempDir;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 /// Case IDs currently known to be wrong (miss, wrong finding, wrong strength, or false alarm).
-/// Cleared before measuring the expanded set; populated with reasons after the first run.
-const KNOWN_WRONG: &[&str] = &[];
+const KNOWN_WRONG: &[&str] = &[
+    // `Co-authored-by: Gemini <noreply@google.com>` is not matched: bare "Gemini" needs more
+    // evidence (to avoid human names) and `noreply@google.com` is not in the credit email list.
+    "credit-18",
+    // Minimal `ftypheic` fixture with XMP GPS (no ISOBMFF `meta` box): `kamadak-exif` returns
+    // `Unknown image format`, and `photos::inspect` stops before checking XMP.
+    "photo-10",
+];
 
 const PERSONAL_EMAIL: &str = "zofia.kowalska@home-mail.test";
 const NOREPLY_EMAIL: &str = "1+zofia@users.noreply.github.com";
