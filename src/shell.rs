@@ -23,6 +23,8 @@ pub struct Word {
     pub quoted: bool,
     /// True if an unexpanded part may turn into several arguments, or start a new one.
     pub splits: bool,
+    /// Name of the variable when the entire word is a simple `$NAME` or `${NAME}` reference.
+    pub var_name: Option<String>,
 }
 
 impl Word {
@@ -32,6 +34,7 @@ impl Word {
             dynamic_from: None,
             quoted: false,
             splits: false,
+            var_name: None,
         }
     }
 
@@ -468,16 +471,39 @@ fn is_bash_meta(b: u8) -> bool {
     )
 }
 
+fn is_simple_var_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn simple_var_name(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix('$')?;
+    let name = rest
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or(rest);
+    is_simple_var_name(name).then_some(name)
+}
+
 fn read_bash_word(src: &str, start: usize, nested: &mut Vec<String>) -> (Word, usize) {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = start;
     let mut word = Word::new();
+    let mut sole_var = false;
 
     while i < len {
         let b = bytes[i];
         if is_bash_meta(b) {
             break;
+        }
+        if sole_var {
+            word.var_name = None;
+            sole_var = false;
         }
         match b {
             b'\'' => {
@@ -493,8 +519,14 @@ fn read_bash_word(src: &str, start: usize, nested: &mut Vec<String>) -> (Word, u
                 }
             }
             b'"' => {
+                let is_first = i == start;
                 word.quoted = true;
                 i = read_bash_double_quoted(src, i + 1, &mut word, nested);
+                if !is_first {
+                    word.var_name = None;
+                } else if word.var_name.is_some() {
+                    sole_var = true;
+                }
             }
             b'\\' => {
                 word.quoted = true;
@@ -513,8 +545,18 @@ fn read_bash_word(src: &str, start: usize, nested: &mut Vec<String>) -> (Word, u
                 }
             }
             b'$' => {
+                let is_first = i == start;
+                let tok_start = i;
+                let before = word.text.len();
                 i = read_bash_dollar(src, i, &mut word, false, nested);
                 word.splits |= word.is_dynamic();
+                if is_first
+                    && word.text.len() == before
+                    && let Some(name) = simple_var_name(&src[tok_start..i])
+                {
+                    word.var_name = Some(name.to_string());
+                    sole_var = true;
+                }
             }
             b'`' => {
                 word.mark_dynamic();
@@ -544,10 +586,16 @@ fn read_bash_double_quoted(
 ) -> usize {
     let bytes = src.as_bytes();
     let len = bytes.len();
+    let dq_start = i;
+    let mut sole_var = false;
     while i < len {
         match bytes[i] {
             b'"' => return i + 1,
             b'\\' if i + 1 < len => {
+                if sole_var {
+                    word.var_name = None;
+                    sole_var = false;
+                }
                 let next = bytes[i + 1];
                 if matches!(next, b'$' | b'`' | b'"' | b'\\') {
                     word.text.push(next as char);
@@ -562,13 +610,29 @@ fn read_bash_double_quoted(
                 }
             }
             b'$' => {
+                if sole_var {
+                    word.var_name = None;
+                    sole_var = false;
+                }
                 let start = i;
+                let before = word.text.len();
                 i = read_bash_dollar(src, i, word, true, nested);
                 // `"$@"` and `"${list[@]}"` are several arguments even inside quotes.
                 let part = &src[start..i];
                 word.splits |= part == "$@" || (part.starts_with("${") && part.contains('@'));
+                if start == dq_start
+                    && word.text.len() == before
+                    && let Some(name) = simple_var_name(part)
+                {
+                    word.var_name = Some(name.to_string());
+                    sole_var = true;
+                }
             }
             b'`' => {
+                if sole_var {
+                    word.var_name = None;
+                    sole_var = false;
+                }
                 word.mark_dynamic();
                 let end = skip_backtick(src, i);
                 if end > i + 1 {
@@ -578,6 +642,10 @@ fn read_bash_double_quoted(
                 i = end;
             }
             _ => {
+                if sole_var {
+                    word.var_name = None;
+                    sole_var = false;
+                }
                 let ch = src[i..].chars().next().unwrap();
                 word.text.push(ch);
                 i += ch.len_utf8();
@@ -1227,11 +1295,16 @@ fn read_ps_word(src: &str, start: usize, nested: &mut Vec<String>) -> (Word, usi
     // `"a"$b` is two arguments, and `a,$b` is a list. A bare `$b` may hold a list.
     let starts_quoted = matches!(bytes[start], b'\'' | b'"');
     let mut is_list = false;
+    let mut sole_var = false;
 
     while i < len {
         let b = bytes[i];
         if is_ps_meta(b) {
             break;
+        }
+        if sole_var {
+            word.var_name = None;
+            sole_var = false;
         }
         match b {
             b'\'' => {
@@ -1258,6 +1331,11 @@ fn read_ps_word(src: &str, start: usize, nested: &mut Vec<String>) -> (Word, usi
                 let is_first = i == start;
                 i = read_ps_double_quoted(src, i + 1, &mut word, nested);
                 word.splits |= starts_quoted && !is_first && word.is_dynamic();
+                if !is_first {
+                    word.var_name = None;
+                } else if word.var_name.is_some() {
+                    sole_var = true;
+                }
             }
             b'`' => {
                 if let Some(next_i) = skip_ps_line_continuation(bytes, i) {
@@ -1268,8 +1346,17 @@ fn read_ps_word(src: &str, start: usize, nested: &mut Vec<String>) -> (Word, usi
             }
             b'$' => {
                 let is_first = i == start;
+                let tok_start = i;
+                let before = word.text.len();
                 i = read_ps_dollar(src, i, &mut word, nested);
                 word.splits |= (starts_quoted || is_first) && word.is_dynamic();
+                if is_first
+                    && word.text.len() == before
+                    && let Some(name) = simple_var_name(&src[tok_start..i])
+                {
+                    word.var_name = Some(name.to_string());
+                    sole_var = true;
+                }
             }
             b'@' if i + 1 < len && bytes[i + 1] == b'(' => {
                 word.mark_dynamic();
@@ -1326,10 +1413,16 @@ fn read_ps_double_quoted(
 ) -> usize {
     let bytes = src.as_bytes();
     let len = bytes.len();
+    let dq_start = i;
+    let mut sole_var = false;
     while i < len {
         match bytes[i] {
             b'"' => {
                 if i + 1 < len && bytes[i + 1] == b'"' {
+                    if sole_var {
+                        word.var_name = None;
+                        sole_var = false;
+                    }
                     word.text.push('"');
                     i += 2;
                 } else {
@@ -1337,12 +1430,33 @@ fn read_ps_double_quoted(
                 }
             }
             b'`' => {
+                if sole_var {
+                    word.var_name = None;
+                    sole_var = false;
+                }
                 i = read_ps_backtick(src, i + 1, &mut word.text);
             }
             b'$' => {
+                if sole_var {
+                    word.var_name = None;
+                    sole_var = false;
+                }
+                let start = i;
+                let before = word.text.len();
                 i = read_ps_dollar(src, i, word, nested);
+                if start == dq_start
+                    && word.text.len() == before
+                    && let Some(name) = simple_var_name(&src[start..i])
+                {
+                    word.var_name = Some(name.to_string());
+                    sole_var = true;
+                }
             }
             _ => {
+                if sole_var {
+                    word.var_name = None;
+                    sole_var = false;
+                }
                 let ch = src[i..].chars().next().unwrap();
                 word.text.push(ch);
                 i += ch.len_utf8();
