@@ -2191,3 +2191,181 @@ fn github_mcp_gists_and_granular_writes() {
         .contains("\"deny\"")
     );
 }
+
+fn notice(output: &str) -> String {
+    let json: Value = serde_json::from_str(output).unwrap_or_else(|e| panic!("{output:?}: {e}"));
+    assert!(
+        json["hookSpecificOutput"]
+            .get("permissionDecision")
+            .is_none(),
+        "{json}"
+    );
+    json["systemMessage"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn t3_code_tools_that_publish_text_are_checked() {
+    use serde_json::json;
+    let s = Sandbox::own_repo("emails = [\"zofia@home.example\"]\nemail = \"block\"\n");
+    assert!(s.lastlook(&["claude", "--yes"]).0);
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(s.claude_dir.join("settings.json")).unwrap())
+            .unwrap();
+    let matcher = settings["hooks"]["PreToolUse"][0]["matcher"]
+        .as_str()
+        .unwrap();
+    let matcher = regex::Regex::new(matcher).unwrap();
+
+    let path = "see /home/zofia/dev";
+    for (tool, input) in [
+        ("pull_request_create", json!({"title":path,"body":"ok"})),
+        ("pull_request_create", json!({"title":"ok","body":CREDIT})),
+        (
+            "pull_request_create",
+            json!({"title":"ok","body":"ask zofia@home.example"}),
+        ),
+        (
+            "pull_request_create",
+            json!({"title":"ok","body":"ok","labels":["ok",path]}),
+        ),
+        (
+            "pull_request_create",
+            json!({"title":"ok","body":"ok","head":path}),
+        ),
+        ("pull_request_update", json!({"number":1,"title":path})),
+        ("pull_request_update", json!({"number":1,"body":path})),
+        ("pull_request_update", json!({"addLabels":[path]})),
+        (
+            "pull_request_respond",
+            json!({"body":path,"reviewThreadId":"x"}),
+        ),
+        (
+            "pull_request_review",
+            json!({"verdict":"comment","body":path}),
+        ),
+        (
+            "pull_request_review",
+            json!({"verdict":"comment","comments":[
+                {"path":"a.rs","line":1,"body":"ok"},{"path":"a.rs","line":2,"body":path}]}),
+        ),
+        (
+            "comment_on_issue",
+            json!({"url":"https://github.com/zofia/work/issues/1","body":CREDIT}),
+        ),
+        ("create_issue", json!({"title":"ok","labels":[path]})),
+    ] {
+        for server in ["t3-code", "plugin_t3-code_t3-code"] {
+            let name = format!("mcp__{server}__{tool}");
+            assert!(matcher.is_match(&name), "{name}");
+            let (code, out, err) = s.hook_tool(&name, input.clone());
+            assert!(code == 0 && err.is_empty(), "{err}");
+            assert!(out.contains("\"deny\""), "{name} {input}: {out}");
+            assert!(!out.contains("/home/zofia"), "{out}");
+        }
+    }
+
+    // Someone else's repo only gets a warning about credit.
+    for (tool, input) in [
+        (
+            "pull_request_respond",
+            json!({"repository":"other/repo","body":CREDIT}),
+        ),
+        (
+            "comment_on_issue",
+            json!({"url":"https://github.com/other/repo/issues/1","body":CREDIT}),
+        ),
+    ] {
+        let (_, out, _) = s.hook_tool(&format!("mcp__t3-code__{tool}"), input);
+        assert!(notice(&out).contains("Claude is credited"), "{out}");
+    }
+}
+
+#[test]
+fn t3_code_tools_stay_quiet_or_say_what_was_not_read() {
+    use serde_json::json;
+    let s = Sandbox::own_repo("");
+    for (tool, input) in [
+        (
+            "pull_request_create",
+            json!({"title":"Fix","body":"Fixes a bug","base":"main","head":"fix","draft":true,
+                "private":false,"stack":false,"labels":["bug"],"environmentId":"x"}),
+        ),
+        (
+            "pull_request_update",
+            json!({"number":1,"repository":"zofia/work","ready":true,"state":"open","body":null,
+                "addLabels":["a"],"removeLabels":["b"],"requestReviewers":["sam"]}),
+        ),
+        (
+            "pull_request_respond",
+            json!({"reviewThreadId":"x","resolved":true}),
+        ),
+        (
+            "pull_request_review",
+            json!({"verdict":"approve","expectedHeadSha":"abc","comments":[
+                {"path":"a.rs","line":3,"startLine":1,"side":"old","body":"Good"}]}),
+        ),
+        (
+            "comment_on_issue",
+            json!({"key":"AB-1","projectId":"x","audience":"internal","body":"Done"}),
+        ),
+        // Nothing in these can hold text of yours.
+        ("pull_request_merge", json!({"expectedHeadSha":"abc"})),
+        ("pull_request_read", json!({"body":CREDIT})),
+    ] {
+        let (code, out, err) = s.hook_tool(&format!("mcp__t3-code__{tool}"), input);
+        assert!(code == 0 && err.is_empty(), "{err}");
+        assert!(clean_publish(&out), "{tool}: {out}");
+    }
+
+    for (tool, input, expected) in [
+        (
+            "pull_request_create",
+            json!({"title":"ok","body":{"text":"x"}}),
+            "body was not text",
+        ),
+        (
+            "pull_request_create",
+            json!({"title":"ok"}),
+            "no readable body",
+        ),
+        (
+            "pull_request_create",
+            json!({"title":"ok","body":"ok","summary":"new"}),
+            "unknown field summary",
+        ),
+        (
+            "pull_request_create",
+            json!({"title":"ok","body":"ok","labels":"bug"}),
+            "labels was not a list",
+        ),
+        (
+            "pull_request_create",
+            json!({"title":"ok","body":"ok","labels":[{"name":"x"}]}),
+            "labels[1] was not text",
+        ),
+        (
+            "pull_request_review",
+            json!({"verdict":"comment","comments":["x"]}),
+            "comments[1] was not an object",
+        ),
+        (
+            "pull_request_review",
+            json!({"verdict":"comment","comments":[{"path":"a","line":1,"body":"ok","suggestion":"x"}]}),
+            "unknown field comments[1].suggestion",
+        ),
+        ("comment_on_issue", json!("text"), "no readable fields"),
+        ("comment_on_issue", json!({"key":"A-1"}), "no readable body"),
+    ] {
+        let (code, out, _) = s.hook_tool(&format!("mcp__t3-code__{tool}"), input);
+        assert_eq!(code, 0);
+        let text = notice(&out);
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    // The name of an unknown field is only shown when it is an ordinary name.
+    let (_, out, _) = s.hook_tool(
+        "mcp__t3-code__pull_request_update",
+        json!({"/home/zofia/dev":"x"}),
+    );
+    assert!(notice(&out).contains("unknown field"), "{out}");
+    assert!(!out.contains("zofia"), "{out}");
+}

@@ -78,7 +78,27 @@ pub(crate) const GITHUB_MCP_TOOLS: &[&str] = &[
     "update_pull_request_body",
     "submit_pending_pull_request_review",
     "add_pull_request_review_comment",
+    // T3 Code. Its merge tool has no field for text.
+    "pull_request_create",
+    "pull_request_update",
+    "pull_request_respond",
+    "pull_request_review",
+    "comment_on_issue",
 ];
+
+/// T3 Code names its server `t3-code`, and Claude Code adds more to that for a plugin. Only
+/// `create_issue` has the same name on GitHub's own server.
+fn is_t3_tool(server: &str, tool: &str) -> bool {
+    match tool {
+        "create_issue" => server.to_ascii_lowercase().contains("t3"),
+        "pull_request_create"
+        | "pull_request_update"
+        | "pull_request_respond"
+        | "pull_request_review"
+        | "comment_on_issue" => true,
+        _ => false,
+    }
+}
 
 fn split_mcp_tool(tool_name: &str) -> Option<(&str, &str)> {
     let rest = tool_name.strip_prefix("mcp__")?;
@@ -248,6 +268,10 @@ fn check_raw(raw: &[u8]) -> Option<String> {
         .unwrap_or_else(|| PathBuf::from("."));
 
     if let Some((server, tool)) = split_mcp_tool(&input.tool_name) {
+        if is_t3_tool(server, tool) {
+            let target = extract_t3_target(tool, &input.tool_input, &base_cwd)?;
+            return evaluate_targets(vec![target], "T3 Code tool call");
+        }
         let target = extract_mcp_target(server, tool, &input.tool_input, &base_cwd)?;
         return evaluate_targets(vec![target], "GitHub MCP tool call");
     }
@@ -569,6 +593,116 @@ fn extract_mcp_target(
         None
     } else {
         Some(target)
+    }
+}
+
+/// Reads every field of a T3 Code tool that can publish text. A field it does not know gives a
+/// notice, so that a newer T3 Code cannot publish something unseen.
+fn extract_t3_target(tool: &str, input: &Value, base_cwd: &Path) -> Option<GhTarget> {
+    let mut target = GhTarget {
+        is_gist: false,
+        cwd: Some(clean_path(base_cwd)),
+        repo: None,
+        texts: Vec::new(),
+        file_paths: Vec::new(),
+        unchecked: Vec::new(),
+    };
+    let Some(map) = input.as_object() else {
+        target
+            .unchecked
+            .push(format!("{tool} had no readable fields"));
+        return Some(target);
+    };
+    let text = |field: &str| map.get(field).and_then(Value::as_str);
+    target.repo = match text("repository") {
+        Some(repo) if !repo.is_empty() => Some(repo.to_string()),
+        _ => text("url").and_then(github_repo_of),
+    };
+
+    let needs = |field: &str| match (tool, field) {
+        ("pull_request_create" | "create_issue", "title") => Some("title"),
+        ("pull_request_create" | "comment_on_issue", "body") => Some("body"),
+        _ => None,
+    };
+    for field in ["title", "body", "head", "base"] {
+        check_mcp_text_field(map, field, needs(field), tool, &mut target);
+    }
+    for (field, value) in map {
+        match field.as_str() {
+            "title" | "body" | "head" | "base" => {}
+            "labels" | "addLabels" | "removeLabels" => {
+                for (label, item) in t3_list(field, value, &mut target) {
+                    match item.as_str() {
+                        Some(text) => target.texts.push(TextItem::plain(label, text.into())),
+                        None => target.unchecked.push(format!("{label} was not text")),
+                    }
+                }
+            }
+            "comments" => {
+                for (label, item) in t3_list(field, value, &mut target) {
+                    let Some(comment) = item.as_object() else {
+                        target.unchecked.push(format!("{label} was not an object"));
+                        continue;
+                    };
+                    for (key, value) in comment {
+                        let label = format!("{label}.{key}");
+                        match (key.as_str(), value) {
+                            ("body", Value::String(text)) => {
+                                target.texts.push(TextItem::plain(label, text.clone()));
+                            }
+                            ("body", _) => target.unchecked.push(format!("{label} was not text")),
+                            ("path" | "line" | "startLine" | "side", _) => {}
+                            _ => note_unknown_field(&label, value, &mut target),
+                        }
+                    }
+                }
+            }
+            // These choose what to act on, or how.
+            "repository" | "number" | "environmentId" | "requestReviewers" | "assignees"
+            | "state" | "verdict" | "expectedHeadSha" | "reviewThreadId" | "url" | "key"
+            | "projectId" | "audience" | "scope" => {}
+            _ => note_unknown_field(field, value, &mut target),
+        }
+    }
+    (!target.texts.is_empty() || !target.unchecked.is_empty()).then_some(target)
+}
+
+fn t3_list<'a>(field: &str, value: &'a Value, target: &mut GhTarget) -> Vec<(String, &'a Value)> {
+    match value {
+        Value::Array(items) => (1..)
+            .zip(items)
+            .map(|(number, item)| (format!("{field}[{number}]"), item))
+            .collect(),
+        Value::Null => vec![],
+        _ => {
+            target.unchecked.push(format!("{field} was not a list"));
+            vec![]
+        }
+    }
+}
+
+/// A switch or a number cannot hold text. The name is only repeated when it is an ordinary name.
+fn note_unknown_field(name: &str, value: &Value, target: &mut GhTarget) {
+    if matches!(value, Value::Null | Value::Bool(_) | Value::Number(_)) {
+        return;
+    }
+    let ordinary = name.len() <= 40
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'[' | b']' | b'.'));
+    target.unchecked.push(if ordinary {
+        format!("unknown field {name}")
+    } else {
+        "unknown field".into()
+    });
+}
+
+/// `owner/repo` from the address of an issue on GitHub.
+fn github_repo_of(url: &str) -> Option<String> {
+    let mut parts = url.strip_prefix("https://github.com/")?.split('/');
+    match (parts.next()?, parts.next()?) {
+        (owner, repo) if !owner.is_empty() && !repo.is_empty() => Some(format!("{owner}/{repo}")),
+        _ => None,
     }
 }
 

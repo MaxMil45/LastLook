@@ -117,7 +117,7 @@ because others may already have a copy.
 | `lastlook check --all` | Check the whole history, including what is already published |
 | `lastlook check --list` | Show every problem, even when there are many of the same kind |
 | `lastlook text pr.md` | Check a pull request description before you post it, also for keys and tokens |
-| `lastlook claude` | Preview turning on Claude Code checks for `gh` commands and GitHub MCP PR/issue/comment/review/gist/file/merge tools (off by default; add `--yes` to enable, `--remove --yes` to turn off) |
+| `lastlook claude` | Preview turning on Claude Code checks for `gh` commands and GitHub MCP PR/issue/comment/review/gist/file/merge tools, and T3 Code's pull request and issue tools (off by default; add `--yes` to enable, `--remove --yes` to turn off) |
 | `lastlook install`, `lastlook uninstall` | Turn it on or off for one project |
 
 ### Updating Claude Code checks
@@ -131,6 +131,9 @@ use `lastlook claude --yes`.
 LastLook checks gist descriptions, filenames and contents (`create_gist`, `update_gist`).
 It also checks single-field issue and pull request title and body edits, edited conversation
 comments, custom issue text fields, pending review submissions and review comments.
+T3 Code's own tools are checked as well: the titles, descriptions, comments, reviews, labels and branch
+names in `pull_request_create`, `pull_request_update`, `pull_request_respond`, `pull_request_review`,
+`comment_on_issue` and `create_issue`. A field LastLook does not know gives a notice.
 Credit rules apply to published messages and descriptions, never to file contents.
 Gists use your personal settings without exceptions from the current repository.
 
