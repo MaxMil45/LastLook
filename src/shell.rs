@@ -1,8 +1,11 @@
 //! Lightweight, non-executing shell tokenizer for Bash and PowerShell commands.
 //!
 //! Splits a command string into simple commands, unquotes static string literals,
-//! reads inline here-documents and PowerShell here-strings, and marks any shell
-//! variable or command substitution as dynamic instead of expanding or running it.
+//! reads inline here-documents and PowerShell here-strings, inspects command
+//! substitutions statically without executing them, records stdout redirections,
+//! and marks any shell variable or command substitution as dynamic.
+
+const MAX_SUB_DEPTH: u8 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shell {
@@ -59,10 +62,22 @@ pub enum Input {
 }
 
 #[derive(Clone, Debug)]
+pub struct OutputRedirect {
+    pub path: String,
+    pub dynamic: bool,
+    pub append: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct Command {
     pub words: Vec<Word>,
+    /// Standard input attached via heredoc, here-string, `< file`, or pipe.
     pub stdin: Option<Input>,
+    /// Standard output redirected to a file via `>` or `>>`.
+    pub stdout_redirect: Option<OutputRedirect>,
     piped_from_prev: bool,
+    /// Raw command-substitution bodies encountered inside this command's words.
+    nested: Vec<String>,
 }
 
 impl Command {
@@ -70,18 +85,36 @@ impl Command {
         Self {
             words: Vec::new(),
             stdin: None,
+            stdout_redirect: None,
             piped_from_prev,
+            nested: Vec::new(),
         }
     }
 }
 
 pub fn parse(shell: Shell, src: &str) -> Vec<Command> {
+    parse_with_depth(shell, src, 0)
+}
+
+fn parse_with_depth(shell: Shell, src: &str, depth: u8) -> Vec<Command> {
     let mut commands = match shell {
         Shell::Bash => parse_bash(src),
         Shell::PowerShell => parse_powershell(src),
     };
     connect_pipes(shell, &mut commands);
-    commands
+    if depth >= MAX_SUB_DEPTH {
+        return commands;
+    }
+
+    let mut out = Vec::with_capacity(commands.len());
+    for mut cmd in commands {
+        let nested = std::mem::take(&mut cmd.nested);
+        out.push(cmd);
+        for sub in nested {
+            out.extend(parse_with_depth(shell, &sub, depth + 1));
+        }
+    }
+    out
 }
 
 /// Propagates statically readable piped inputs (`cat <<'EOF' | gh ...`, `@'...'@ | gh ...`,
@@ -152,6 +185,15 @@ fn powershell_pipe_source(prev: &Command) -> Input {
         };
     }
     Input::PipeCommand
+}
+
+/// Advances past an escape byte (`\` or `` ` ``) and the full UTF-8 character following it.
+fn skip_escaped(src: &str, i: usize) -> usize {
+    if i + 1 >= src.len() {
+        return src.len();
+    }
+    let ch = src[i + 1..].chars().next().unwrap();
+    i + 1 + ch.len_utf8()
 }
 
 // ---------------------------------------------------------------------------
@@ -227,8 +269,11 @@ fn parse_bash(src: &str) -> Vec<Command> {
             continue;
         }
 
-        // Command separators & grouping
-        if matches!(b, b';' | b'(' | b')' | b'{' | b'}') {
+        // Command separators & grouping. `{` and `}` are only grouping operators when
+        // standalone words, so `repos/{owner}/{repo}` stays one intact word.
+        if matches!(b, b';' | b'(' | b')')
+            || (matches!(b, b'{' | b'}') && (i + 1 >= len || is_bash_meta(bytes[i + 1])))
+        {
             i += 1;
             expect_input_file = false;
             expect_herestring = false;
@@ -270,7 +315,7 @@ fn parse_bash(src: &str) -> Vec<Command> {
             continue;
         }
 
-        // Redirections
+        // Input redirections
         if b == b'<' {
             if i + 2 < len && bytes[i + 1] == b'<' && bytes[i + 2] == b'<' {
                 i += 3;
@@ -295,38 +340,69 @@ fn parse_bash(src: &str) -> Vec<Command> {
             continue;
         }
 
-        if b == b'>' {
-            i += 1;
-            if i < len && matches!(bytes[i], b'>' | b'&' | b'|') {
-                i += 1;
-            }
-            // Skip the redirection target word so it does not pollute command arguments.
-            while i < len && matches!(bytes[i], b' ' | b'\t') {
-                i += 1;
-            }
-            if i < len && !is_bash_meta(bytes[i]) {
-                let (_, next_i) = read_bash_word(src, i);
-                i = next_i;
-            }
-            continue;
-        }
-
-        // Fd-prefixed output redirect like `2>&1` or `2>/dev/null`
-        if b.is_ascii_digit() {
+        // Output redirections (`>`, `>>`, `>|`, `1>`, `2>`)
+        let (is_stdout_redir, redir_pos) = if b == b'>' {
+            (true, Some(i))
+        } else if b.is_ascii_digit() {
             let mut j = i;
             while j < len && bytes[j].is_ascii_digit() {
                 j += 1;
             }
             if j < len && bytes[j] == b'>' {
-                i = j;
-                continue;
+                (&src[i..j] == "1", Some(j))
+            } else {
+                (false, None)
             }
+        } else {
+            (false, None)
+        };
+        if let Some(gt) = redir_pos {
+            i = gt + 1;
+            let mut append = false;
+            let mut is_fd_dup = false;
+            if i < len {
+                match bytes[i] {
+                    b'>' => {
+                        append = true;
+                        i += 1;
+                    }
+                    b'&' => {
+                        is_fd_dup = true;
+                        i += 1;
+                    }
+                    b'|' => {
+                        i += 1;
+                    }
+                    _ => {}
+                }
+            }
+            while i < len && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            if i < len && !is_bash_meta(bytes[i]) {
+                let cmd_idx = commands.len() - 1;
+                let mut nested = Vec::new();
+                let (target, next_i) = read_bash_word(src, i, &mut nested);
+                i = next_i;
+                commands[cmd_idx].nested.extend(nested);
+                if is_stdout_redir && !is_fd_dup {
+                    let dynamic = target.is_dynamic();
+                    commands[cmd_idx].stdout_redirect = Some(OutputRedirect {
+                        path: target.text,
+                        dynamic,
+                        append,
+                    });
+                }
+            }
+            continue;
         }
 
-        let (word, next_i) = read_bash_word(src, i);
-        i = next_i;
-
         let cmd_idx = commands.len() - 1;
+        let mut nested = Vec::new();
+        let (word, next_i) = read_bash_word(src, i, &mut nested);
+        i = next_i;
+        commands[cmd_idx].nested.extend(nested);
+
         if let Some(strip_tabs) = expect_heredoc.take() {
             if !word.text.is_empty() {
                 pending.push(PendingHeredoc {
@@ -356,7 +432,10 @@ fn parse_bash(src: &str) -> Vec<Command> {
         }
     }
 
-    if commands.last().is_some_and(|c| c.words.is_empty()) {
+    if commands
+        .last()
+        .is_some_and(|c| c.words.is_empty() && c.nested.is_empty())
+    {
         commands.pop();
     }
     commands
@@ -365,11 +444,11 @@ fn parse_bash(src: &str) -> Vec<Command> {
 fn is_bash_meta(b: u8) -> bool {
     matches!(
         b,
-        b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')' | b'{' | b'}'
+        b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')'
     )
 }
 
-fn read_bash_word(src: &str, start: usize) -> (Word, usize) {
+fn read_bash_word(src: &str, start: usize, nested: &mut Vec<String>) -> (Word, usize) {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = start;
@@ -395,7 +474,7 @@ fn read_bash_word(src: &str, start: usize) -> (Word, usize) {
             }
             b'"' => {
                 word.quoted = true;
-                i = read_bash_double_quoted(src, i + 1, &mut word);
+                i = read_bash_double_quoted(src, i + 1, &mut word, nested);
             }
             b'\\' => {
                 word.quoted = true;
@@ -414,11 +493,16 @@ fn read_bash_word(src: &str, start: usize) -> (Word, usize) {
                 }
             }
             b'$' => {
-                i = read_bash_dollar(src, i, &mut word, false);
+                i = read_bash_dollar(src, i, &mut word, false, nested);
             }
             b'`' => {
                 word.mark_dynamic();
-                i = skip_backtick(src, i);
+                let end = skip_backtick(src, i);
+                if end > i + 1 {
+                    let inner_end = if bytes[end - 1] == b'`' { end - 1 } else { end };
+                    nested.push(src[i + 1..inner_end].to_string());
+                }
+                i = end;
             }
             _ => {
                 let ch = src[i..].chars().next().unwrap();
@@ -430,7 +514,12 @@ fn read_bash_word(src: &str, start: usize) -> (Word, usize) {
     (word, i)
 }
 
-fn read_bash_double_quoted(src: &str, mut i: usize, word: &mut Word) -> usize {
+fn read_bash_double_quoted(
+    src: &str,
+    mut i: usize,
+    word: &mut Word,
+    nested: &mut Vec<String>,
+) -> usize {
     let bytes = src.as_bytes();
     let len = bytes.len();
     while i < len {
@@ -451,11 +540,16 @@ fn read_bash_double_quoted(src: &str, mut i: usize, word: &mut Word) -> usize {
                 }
             }
             b'$' => {
-                i = read_bash_dollar(src, i, word, true);
+                i = read_bash_dollar(src, i, word, true, nested);
             }
             b'`' => {
                 word.mark_dynamic();
-                i = skip_backtick(src, i);
+                let end = skip_backtick(src, i);
+                if end > i + 1 {
+                    let inner_end = if bytes[end - 1] == b'`' { end - 1 } else { end };
+                    nested.push(src[i + 1..inner_end].to_string());
+                }
+                i = end;
             }
             _ => {
                 let ch = src[i..].chars().next().unwrap();
@@ -467,7 +561,13 @@ fn read_bash_double_quoted(src: &str, mut i: usize, word: &mut Word) -> usize {
     i
 }
 
-fn read_bash_dollar(src: &str, i: usize, word: &mut Word, in_double_quotes: bool) -> usize {
+fn read_bash_dollar(
+    src: &str,
+    i: usize,
+    word: &mut Word,
+    in_double_quotes: bool,
+    nested: &mut Vec<String>,
+) -> usize {
     let bytes = src.as_bytes();
     let len = bytes.len();
     if i + 1 >= len {
@@ -481,16 +581,21 @@ fn read_bash_dollar(src: &str, i: usize, word: &mut Word, in_double_quotes: bool
         }
         b'"' if !in_double_quotes => {
             word.quoted = true;
-            read_bash_double_quoted(src, i + 2, word)
+            read_bash_double_quoted(src, i + 2, word, nested)
         }
         b'(' => {
-            // Arithmetic expansion $((...)) is always dynamic.
+            // Arithmetic expansion $((...)) is always dynamic and not a command.
             if i + 2 < len && bytes[i + 2] == b'(' {
                 word.mark_dynamic();
                 return skip_balanced_parens(src, i + 1, b'\\');
             }
             let end = skip_balanced_parens(src, i + 1, b'\\');
-            let inner = &src[i + 2..end.saturating_sub(1)];
+            let inner_end = if end > i + 2 && bytes[end - 1] == b')' {
+                end - 1
+            } else {
+                end
+            };
+            let inner = &src[i + 2..inner_end];
             // Recognise the standard Bash idiom `$(cat <<'EOF'\n...\nEOF\n)` statically.
             if let Some((body, dynamic)) = extract_static_cat_heredoc(inner) {
                 word.text.push_str(&body);
@@ -499,6 +604,9 @@ fn read_bash_dollar(src: &str, i: usize, word: &mut Word, in_double_quotes: bool
                 }
             } else {
                 word.mark_dynamic();
+                if !inner.trim().is_empty() {
+                    nested.push(inner.to_string());
+                }
             }
             end
         }
@@ -571,7 +679,12 @@ fn read_ansi_c_quote(src: &str, mut i: usize, out: &mut String) -> usize {
                         i = next;
                         continue;
                     }
-                    c => out.push(c as char),
+                    _ => {
+                        let ch = src[i..].chars().next().unwrap();
+                        out.push(ch);
+                        i += ch.len_utf8();
+                        continue;
+                    }
                 }
                 i += 1;
             }
@@ -605,9 +718,12 @@ fn skip_backtick(src: &str, mut i: usize) -> usize {
     i += 1; // skip opening `
     while i < len {
         match bytes[i] {
-            b'\\' if i + 1 < len => i += 2,
+            b'\\' => i = skip_escaped(src, i),
             b'`' => return i + 1,
-            _ => i += 1,
+            _ => {
+                let ch = src[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
         }
     }
     i
@@ -619,7 +735,7 @@ fn skip_balanced_braces(src: &str, mut i: usize, escape: u8) -> usize {
     let mut depth = 0usize;
     while i < len {
         match bytes[i] {
-            b if b == escape && i + 1 < len => i += 2,
+            b if b == escape => i = skip_escaped(src, i),
             b'\'' => {
                 i += 1;
                 while i < len && bytes[i] != b'\'' {
@@ -632,10 +748,11 @@ fn skip_balanced_braces(src: &str, mut i: usize, escape: u8) -> usize {
             b'"' => {
                 i += 1;
                 while i < len && bytes[i] != b'"' {
-                    if bytes[i] == escape && i + 1 < len {
-                        i += 2;
+                    if bytes[i] == escape {
+                        i = skip_escaped(src, i);
                     } else {
-                        i += 1;
+                        let ch = src[i..].chars().next().unwrap();
+                        i += ch.len_utf8();
                     }
                 }
                 if i < len {
@@ -653,7 +770,10 @@ fn skip_balanced_braces(src: &str, mut i: usize, escape: u8) -> usize {
                     return i;
                 }
             }
-            _ => i += 1,
+            _ => {
+                let ch = src[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
         }
     }
     i
@@ -667,8 +787,6 @@ fn skip_balanced_parens(src: &str, mut i: usize, escape: u8) -> usize {
     let mut depth = 0usize;
     let mut in_single = false;
     let mut in_double = false;
-    // Track simple heredocs inside `$(cat <<'EOF'\n...\nEOF)` so quotes inside the body
-    // do not confuse paren matching.
     while i < len {
         if escape == b'\\'
             && !in_single
@@ -688,7 +806,8 @@ fn skip_balanced_parens(src: &str, mut i: usize, escape: u8) -> usize {
             while j < len && matches!(bytes[j], b' ' | b'\t') {
                 j += 1;
             }
-            let (delim, after_delim) = read_bash_word(src, j);
+            let mut ignored = Vec::new();
+            let (delim, after_delim) = read_bash_word(src, j, &mut ignored);
             if !delim.text.is_empty()
                 && let Some(nl) = src[after_delim..].find('\n')
             {
@@ -708,18 +827,19 @@ fn skip_balanced_parens(src: &str, mut i: usize, escape: u8) -> usize {
             continue;
         }
         if in_double {
-            if b == escape && i + 1 < len {
-                i += 2;
+            if b == escape {
+                i = skip_escaped(src, i);
             } else if b == b'"' {
                 in_double = false;
                 i += 1;
             } else {
-                i += 1;
+                let ch = src[i..].chars().next().unwrap();
+                i += ch.len_utf8();
             }
             continue;
         }
         match b {
-            b if b == escape && i + 1 < len => i += 2,
+            b if b == escape => i = skip_escaped(src, i),
             b'\'' => {
                 in_single = true;
                 i += 1;
@@ -739,7 +859,10 @@ fn skip_balanced_parens(src: &str, mut i: usize, escape: u8) -> usize {
                     return i;
                 }
             }
-            _ => i += 1,
+            _ => {
+                let ch = src[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
         }
     }
     i
@@ -759,18 +882,17 @@ fn extract_static_cat_heredoc(inner: &str) -> Option<(String, bool)> {
         None => (false, rest),
     };
     let rest = rest.trim_start_matches([' ', '\t']);
-    let (delim, consumed) = read_bash_word(rest, 0);
+    let mut ignored = Vec::new();
+    let (delim, consumed) = read_bash_word(rest, 0, &mut ignored);
     if delim.text.is_empty() || delim.is_dynamic() {
         return None;
     }
     let after_delim = &rest[consumed..];
     let nl = after_delim.find('\n')?;
-    // Nothing else on the `cat <<EOF` line besides horizontal whitespace.
     if !after_delim[..nl].trim().is_empty() {
         return None;
     }
     let (body, after_body) = read_bash_heredoc_body(after_delim, nl + 1, &delim.text, strip_tabs);
-    // Reject if there are extra commands after the heredoc inside `$(...)`.
     if !after_delim[after_body..].trim().is_empty() {
         return None;
     }
@@ -813,7 +935,7 @@ fn has_bash_expansion(text: &str) -> bool {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' if i + 1 < bytes.len() => i += 2,
+            b'\\' => i = skip_escaped(text, i),
             b'`' => return true,
             b'$' if i + 1 < bytes.len() => {
                 let next = bytes[i + 1];
@@ -822,7 +944,10 @@ fn has_bash_expansion(text: &str) -> bool {
                 }
                 i += 1;
             }
-            _ => i += 1,
+            _ => {
+                let ch = text[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
         }
     }
     false
@@ -858,7 +983,8 @@ fn parse_powershell(src: &str) -> Vec<Command> {
         if b == b'<' && i + 1 < len && bytes[i + 1] == b'#' {
             i += 2;
             while i + 1 < len && !(bytes[i] == b'#' && bytes[i + 1] == b'>') {
-                i += 1;
+                let ch = src[i..].chars().next().unwrap();
+                i += ch.len_utf8();
             }
             i = (i + 2).min(len);
             continue;
@@ -872,7 +998,8 @@ fn parse_powershell(src: &str) -> Vec<Command> {
             continue;
         }
 
-        // Command separators
+        // Command separators and script block delimiters at token boundaries.
+        // Mid-word `{` and `}` (such as `repos/{owner}/{repo}`) stay intact inside `read_ps_word`.
         if matches!(b, b'\n' | b';' | b'(' | b')' | b'{' | b'}') {
             i += 1;
             if !commands.last().is_none_or(|c| c.words.is_empty()) {
@@ -889,8 +1016,13 @@ fn parse_powershell(src: &str) -> Vec<Command> {
                 }
                 continue;
             }
-            // In PowerShell, `&` at the start of a command is the call operator (`& gh ...`).
-            if commands.last().is_some_and(|c| c.words.is_empty()) {
+            // In PowerShell, `&` before a command (or after `=`) is the call operator.
+            if commands.last().is_some_and(|c| {
+                c.words.is_empty()
+                    || c.words
+                        .last()
+                        .is_some_and(|w| !w.is_dynamic() && matches!(w.text.as_str(), "=" | "+="))
+            }) {
                 i += 1;
                 continue;
             }
@@ -908,23 +1040,77 @@ fn parse_powershell(src: &str) -> Vec<Command> {
             continue;
         }
 
+        // Output redirections (`>`, `>>`, `1>`, `2>`, `*>`)
+        let (is_stdout_redir, redir_pos) = if b == b'>' {
+            (true, Some(i))
+        } else if (b.is_ascii_digit() || b == b'*') && i + 1 < len && bytes[i + 1] == b'>' {
+            (b == b'1', Some(i + 1))
+        } else {
+            (false, None)
+        };
+        if let Some(gt) = redir_pos {
+            i = gt + 1;
+            let mut append = false;
+            let mut is_stream_dup = false;
+            if i < len {
+                match bytes[i] {
+                    b'>' => {
+                        append = true;
+                        i += 1;
+                    }
+                    b'&' => {
+                        is_stream_dup = true;
+                        i += 1;
+                    }
+                    _ => {}
+                }
+            }
+            while i < len && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            if i < len && !is_ps_meta(bytes[i]) {
+                let cmd_idx = commands.len() - 1;
+                let mut nested = Vec::new();
+                let (target, next_i) = read_ps_word(src, i, &mut nested);
+                i = next_i;
+                commands[cmd_idx].nested.extend(nested);
+                if is_stdout_redir && !is_stream_dup {
+                    let dynamic = target.is_dynamic();
+                    commands[cmd_idx].stdout_redirect = Some(OutputRedirect {
+                        path: target.text,
+                        dynamic,
+                        append,
+                    });
+                }
+            }
+            continue;
+        }
+
         // PowerShell here-strings: @' ... '@ or @" ... "@
         if b == b'@'
             && i + 1 < len
             && matches!(bytes[i + 1], b'\'' | b'"')
-            && let Some((word, next_i)) = try_read_ps_herestring(src, i)
+            && let Some((word, next_i, nested)) = try_read_ps_herestring(src, i)
         {
-            commands.last_mut().unwrap().words.push(word);
+            let last = commands.last_mut().unwrap();
+            last.words.push(word);
+            last.nested.extend(nested);
             i = next_i;
             continue;
         }
 
-        let (word, next_i) = read_ps_word(src, i);
+        let cmd_idx = commands.len() - 1;
+        let mut nested = Vec::new();
+        let (word, next_i) = read_ps_word(src, i, &mut nested);
         i = next_i;
-        commands.last_mut().unwrap().words.push(word);
+        commands[cmd_idx].nested.extend(nested);
+        commands[cmd_idx].words.push(word);
     }
 
-    if commands.last().is_some_and(|c| c.words.is_empty()) {
+    if commands
+        .last()
+        .is_some_and(|c| c.words.is_empty() && c.nested.is_empty())
+    {
         commands.pop();
     }
     commands
@@ -945,7 +1131,7 @@ fn skip_ps_line_continuation(bytes: &[u8], i: usize) -> Option<usize> {
     }
 }
 
-fn try_read_ps_herestring(src: &str, start: usize) -> Option<(Word, usize)> {
+fn try_read_ps_herestring(src: &str, start: usize) -> Option<(Word, usize, Vec<String>)> {
     let bytes = src.as_bytes();
     let quote = bytes[start + 1];
     let mut j = start + 2;
@@ -966,17 +1152,17 @@ fn try_read_ps_herestring(src: &str, start: usize) -> Option<(Word, usize)> {
         let line_start = i;
         let line_end = src[i..].find('\n').map_or(src.len(), |off| i + off);
         let line = src[line_start..line_end].trim_end_matches('\r');
-        // Closing delimiter must start at column 0 (`'@` or `"@`).
         if line.len() >= 2 && line.as_bytes()[0] == quote && line.as_bytes()[1] == b'@' {
             let close_end = line_start + 2;
             let mut word = Word::new();
+            let mut nested = Vec::new();
             word.quoted = true;
             if quote == b'\'' {
                 word.text = raw;
             } else {
-                expand_ps_double_quoted_text(&raw, &mut word);
+                expand_ps_double_quoted_text(&raw, &mut word, &mut nested);
             }
-            return Some((word, close_end));
+            return Some((word, close_end, nested));
         }
         if !raw.is_empty() {
             raw.push('\n');
@@ -990,23 +1176,24 @@ fn try_read_ps_herestring(src: &str, start: usize) -> Option<(Word, usize)> {
     }
 
     let mut word = Word::new();
+    let mut nested = Vec::new();
     word.quoted = true;
     if quote == b'\'' {
         word.text = raw;
     } else {
-        expand_ps_double_quoted_text(&raw, &mut word);
+        expand_ps_double_quoted_text(&raw, &mut word, &mut nested);
     }
-    Some((word, src.len()))
+    Some((word, src.len(), nested))
 }
 
 fn is_ps_meta(b: u8) -> bool {
     matches!(
         b,
-        b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'{' | b'}'
+        b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'>' | b'(' | b')'
     )
 }
 
-fn read_ps_word(src: &str, start: usize) -> (Word, usize) {
+fn read_ps_word(src: &str, start: usize, nested: &mut Vec<String>) -> (Word, usize) {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = start;
@@ -1039,7 +1226,7 @@ fn read_ps_word(src: &str, start: usize) -> (Word, usize) {
             }
             b'"' => {
                 word.quoted = true;
-                i = read_ps_double_quoted(src, i + 1, &mut word);
+                i = read_ps_double_quoted(src, i + 1, &mut word, nested);
             }
             b'`' => {
                 if let Some(next_i) = skip_ps_line_continuation(bytes, i) {
@@ -1049,11 +1236,20 @@ fn read_ps_word(src: &str, start: usize) -> (Word, usize) {
                 i = read_ps_backtick(src, i + 1, &mut word.text);
             }
             b'$' => {
-                i = read_ps_dollar(src, i, &mut word);
+                i = read_ps_dollar(src, i, &mut word, nested);
             }
             b'@' if i + 1 < len && bytes[i + 1] == b'(' => {
                 word.mark_dynamic();
-                i = skip_balanced_parens(src, i + 1, b'`');
+                let end = skip_balanced_parens(src, i + 1, b'`');
+                let inner_end = if end > i + 2 && bytes[end - 1] == b')' {
+                    end - 1
+                } else {
+                    end
+                };
+                if !src[i + 2..inner_end].trim().is_empty() {
+                    nested.push(src[i + 2..inner_end].to_string());
+                }
+                i = end;
             }
             _ => {
                 let ch = src[i..].chars().next().unwrap();
@@ -1065,7 +1261,12 @@ fn read_ps_word(src: &str, start: usize) -> (Word, usize) {
     (word, i)
 }
 
-fn read_ps_double_quoted(src: &str, mut i: usize, word: &mut Word) -> usize {
+fn read_ps_double_quoted(
+    src: &str,
+    mut i: usize,
+    word: &mut Word,
+    nested: &mut Vec<String>,
+) -> usize {
     let bytes = src.as_bytes();
     let len = bytes.len();
     while i < len {
@@ -1082,7 +1283,7 @@ fn read_ps_double_quoted(src: &str, mut i: usize, word: &mut Word) -> usize {
                 i = read_ps_backtick(src, i + 1, &mut word.text);
             }
             b'$' => {
-                i = read_ps_dollar(src, i, word);
+                i = read_ps_dollar(src, i, word, nested);
             }
             _ => {
                 let ch = src[i..].chars().next().unwrap();
@@ -1094,7 +1295,7 @@ fn read_ps_double_quoted(src: &str, mut i: usize, word: &mut Word) -> usize {
     i
 }
 
-fn expand_ps_double_quoted_text(src: &str, word: &mut Word) {
+fn expand_ps_double_quoted_text(src: &str, word: &mut Word, nested: &mut Vec<String>) {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -1104,7 +1305,7 @@ fn expand_ps_double_quoted_text(src: &str, word: &mut Word) {
                 i = read_ps_backtick(src, i + 1, &mut word.text);
             }
             b'$' => {
-                i = read_ps_dollar(src, i, word);
+                i = read_ps_dollar(src, i, word, nested);
             }
             _ => {
                 let ch = src[i..].chars().next().unwrap();
@@ -1151,7 +1352,7 @@ fn read_ps_backtick(src: &str, i: usize, out: &mut String) -> usize {
     i + 1
 }
 
-fn read_ps_dollar(src: &str, i: usize, word: &mut Word) -> usize {
+fn read_ps_dollar(src: &str, i: usize, word: &mut Word, nested: &mut Vec<String>) -> usize {
     let bytes = src.as_bytes();
     let len = bytes.len();
     if i + 1 >= len {
@@ -1161,7 +1362,16 @@ fn read_ps_dollar(src: &str, i: usize, word: &mut Word) -> usize {
     match bytes[i + 1] {
         b'(' => {
             word.mark_dynamic();
-            skip_balanced_parens(src, i + 1, b'`')
+            let end = skip_balanced_parens(src, i + 1, b'`');
+            let inner_end = if end > i + 2 && bytes[end - 1] == b')' {
+                end - 1
+            } else {
+                end
+            };
+            if !src[i + 2..inner_end].trim().is_empty() {
+                nested.push(src[i + 2..inner_end].to_string());
+            }
+            end
         }
         b'{' => {
             word.mark_dynamic();

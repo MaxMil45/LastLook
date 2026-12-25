@@ -620,3 +620,280 @@ fn claude_settings_preview_merge_preserve_remove_and_doctor() {
     );
     assert!(user.contains("Claude is credited"), "{user}");
 }
+
+#[test]
+fn review_case_1_and_2_command_substitutions_are_checked() {
+    let s = Sandbox::own_repo("");
+    // 1. Assignment from command substitution
+    s.deny_reason(
+        "Bash",
+        r#"url=$(gh pr create -t ok --body "/home/zofia/dev")"#,
+    );
+    // 2. Quoted command substitution inside another command (Bash and PowerShell)
+    s.deny_reason(
+        "Bash",
+        r#"echo "$(gh pr create -t ok --body '/home/zofia/dev')""#,
+    );
+    s.deny_reason(
+        "PowerShell",
+        r#"Write-Output "$(gh pr create -t ok --body '/home/zofia/dev')""#,
+    );
+}
+
+#[test]
+fn review_case_3_to_6_control_flow_negation_and_wrappers() {
+    let s = Sandbox::own_repo("");
+    // 3. if ... then ... fi (Bash and PowerShell)
+    s.deny_reason(
+        "Bash",
+        r#"if true; then gh pr create -t ok --body "/home/zofia/dev"; fi"#,
+    );
+    s.deny_reason(
+        "PowerShell",
+        r#"if ($true) { gh pr create -t ok --body '/home/zofia/dev' }"#,
+    );
+    // 4. for ... do ... done (Bash and PowerShell)
+    s.deny_reason(
+        "Bash",
+        r#"for n in 1 2; do gh pr comment $n --body "/home/zofia/dev"; done"#,
+    );
+    s.deny_reason(
+        "PowerShell",
+        r#"foreach ($n in 1,2) { gh pr comment $n --body '/home/zofia/dev' }"#,
+    );
+    // 5. Negated pipeline
+    s.deny_reason("Bash", r#"! gh pr comment 1 --body "/home/zofia/dev""#);
+    // 6. timeout wrapper
+    s.deny_reason(
+        "Bash",
+        r#"timeout 60 gh pr comment 1 --body "/home/zofia/dev""#,
+    );
+    s.deny_reason(
+        "Bash",
+        r#"timeout -k 5 60 gh pr comment 1 --body "/home/zofia/dev""#,
+    );
+}
+
+#[test]
+fn review_case_7_braces_inside_words_do_not_split_commands() {
+    let s = Sandbox::own_repo("");
+    s.deny_reason(
+        "Bash",
+        r#"gh api repos/{owner}/{repo}/issues -f title=x -f body="/home/zofia/dev""#,
+    );
+    s.deny_reason(
+        "PowerShell",
+        r#"gh api repos/{owner}/{repo}/issues -f title=x -f body='/home/zofia/dev'"#,
+    );
+}
+
+#[test]
+fn review_case_8_to_11_aliases_flag_order_extra_commands_and_combined_short_flags() {
+    let s = Sandbox::own_repo("");
+    s.write("add.txt", "See /home/zofia/dev\n");
+
+    // 8. Aliases (new)
+    for (tool, cmd) in [
+        ("Bash", r#"gh pr new -t ok --body "/home/zofia/dev""#),
+        ("PowerShell", r#"gh pr new -t ok --body '/home/zofia/dev'"#),
+        ("Bash", r#"gh issue new -t ok --body "/home/zofia/dev""#),
+        ("Bash", r#"gh release new v1.0 --notes "/home/zofia/dev""#),
+        ("Bash", r#"gh gist new --desc "/home/zofia/dev" add.txt"#),
+        (
+            "Bash",
+            r#"gh repo new my-repo --description "/home/zofia/dev""#,
+        ),
+    ] {
+        s.deny_reason(tool, cmd);
+    }
+
+    // 9. Flag between group and subcommand
+    s.deny_reason(
+        "Bash",
+        r#"gh pr -R zofia/work comment 1 --body "/home/zofia/dev""#,
+    );
+    let (user, _) = s.allowed_notice(
+        "Bash",
+        &format!(r#"gh pr -R other/repo comment 1 --body "{CREDIT}""#),
+    );
+    assert!(user.contains("Claude is credited"), "{user}");
+
+    // 10. Additional publishing subcommands and text flags
+    for cmd in [
+        r#"gh issue close 1 --comment "/home/zofia/dev""#,
+        r#"gh issue reopen 1 -c "/home/zofia/dev""#,
+        r#"gh pr close 1 --comment "/home/zofia/dev""#,
+        r#"gh pr reopen 1 -c "/home/zofia/dev""#,
+        r#"gh pr revert 1 --body "/home/zofia/dev""#,
+        r#"gh repo create my-repo --description "/home/zofia/dev""#,
+        r#"gh repo edit --description "/home/zofia/dev""#,
+        r#"gh gist edit 1234 --desc "/home/zofia/dev""#,
+        r#"gh gist edit 1234 --add add.txt"#,
+    ] {
+        s.deny_reason("Bash", cmd);
+    }
+
+    // 11. Combined short flags (Bash and PowerShell)
+    for (tool, cmd) in [
+        ("Bash", r#"gh pr create -t ok -db "/home/zofia/dev""#),
+        ("PowerShell", r#"gh pr create -t ok -db '/home/zofia/dev'"#),
+        ("Bash", r#"gh pr merge 12 -sb "/home/zofia/dev""#),
+        ("Bash", r#"gh gist create -pd "/home/zofia/dev" -"#),
+    ] {
+        s.deny_reason(tool, cmd);
+    }
+}
+
+#[test]
+fn review_case_12_file_written_earlier_in_same_command_never_trusts_old_file() {
+    let s = Sandbox::own_repo("");
+    // Pre-existing clean file on disk that gets overwritten later in the same command.
+    s.write("body.md", "Clean older content.\n");
+
+    // Bash heredoc overwrite -> must check the new heredoc, not the clean old file.
+    s.deny_reason(
+        "Bash",
+        "cat > body.md <<'EOF'\n/home/zofia/dev\nEOF\ngh pr create -t ok --body-file body.md",
+    );
+    // Bash unreadable overwrite -> must NOT trust old clean file; must report not checked.
+    let (user, _) = s.allowed_notice(
+        "Bash",
+        "git log -1 > body.md && gh pr create -t ok --body-file body.md",
+    );
+    assert!(user.to_lowercase().contains("not check"), "{user}");
+
+    // PowerShell Set-Content, Out-File, >, >> with readable leak -> must block.
+    for cmd in [
+        "@'\n/home/zofia/dev\n'@ | Set-Content body.md; gh pr create -t ok --body-file body.md",
+        "Set-Content -Path body.md -Value 'See /home/zofia/dev'; gh pr create -t ok --body-file body.md",
+        "@'\n/home/zofia/dev\n'@ | Out-File body.md; gh pr create -t ok --body-file body.md",
+        "'See /home/zofia/dev' > body.md; gh pr create -t ok --body-file body.md",
+        "'See /home/zofia/dev' >> body.md; gh pr create -t ok --body-file body.md",
+    ] {
+        s.deny_reason("PowerShell", cmd);
+    }
+
+    // PowerShell unreadable overwrite -> must NOT trust old clean file; must report not checked.
+    let (user, _) = s.allowed_notice(
+        "PowerShell",
+        "Get-Date | Set-Content body.md; gh pr create -t ok --body-file body.md",
+    );
+    assert!(user.to_lowercase().contains("not check"), "{user}");
+}
+
+#[test]
+fn review_case_13_powershell_variable_assignment_from_gh() {
+    let s = Sandbox::own_repo("");
+    s.deny_reason(
+        "PowerShell",
+        r#"$url = gh pr create -t ok --body '/home/zofia/dev'"#,
+    );
+    s.deny_reason(
+        "PowerShell",
+        r#"$url = & gh pr create -t ok --body '/home/zofia/dev'"#,
+    );
+}
+
+#[test]
+fn review_case_14_git_bash_drive_paths_on_windows() {
+    if !cfg!(windows) {
+        return;
+    }
+    let s = Sandbox::own_repo("");
+    let to_git_bash = |path: &Path| -> String {
+        let raw = path.display().to_string().replace('\\', "/");
+        let bytes = raw.as_bytes();
+        assert!(
+            bytes.len() >= 2 && bytes[1] == b':',
+            "expected drive path: {raw}"
+        );
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        format!("/{drive}{}", &raw[2..])
+    };
+
+    // File path via /c/...
+    s.write("winbody.md", "See /home/zofia/dev\n");
+    let bash_file = to_git_bash(&s.repo.join("winbody.md"));
+    s.deny_reason(
+        "Bash",
+        &format!("gh pr create -t ok --body-file '{bash_file}'"),
+    );
+
+    // cd /c/other/repo must apply the other repo's rules (.lastlook.toml / origin).
+    let other = s.root.path().join("other-repo");
+    fs::create_dir_all(&other).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = s.command("git", &other).args(args).output().unwrap();
+        assert!(out.status.success());
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["remote", "add", "origin", "https://github.com/other/repo"]);
+    let bash_other = to_git_bash(&other);
+    let (user, _) = s.allowed_notice(
+        "Bash",
+        &format!("cd '{bash_other}' && gh pr comment 1 --body \"{CREDIT}\""),
+    );
+    assert!(user.contains("Claude is credited"), "{user}");
+
+    // /tmp/... stays an honest "not checked" notice on Windows.
+    let (user, _) = s.allowed_notice(
+        "Bash",
+        "gh pr create -t ok --body-file /tmp/lastlook-nonexistent-body.md",
+    );
+    assert!(user.to_lowercase().contains("not check"), "{user}");
+}
+
+#[test]
+fn review_case_15_non_ascii_escapes_do_not_panic() {
+    let s = Sandbox::own_repo("");
+    s.deny_reason("Bash", "gh pr create -t $'\\é' --body '/home/zofia/dev'");
+    s.deny_reason(
+        "Bash",
+        "gh pr create -t ok --body \"$(echo \\é) /home/zofia/dev\"",
+    );
+}
+
+#[test]
+fn review_case_16_commit_msg_matches_push_check_for_emails() {
+    let s = Sandbox::own_repo("emails = [\"zofia@example.com\"]\nemail = \"block\"\n");
+    // commit-msg hook must NOT be stricter than git push for a Signed-off-by personal email.
+    s.write(
+        "msg.txt",
+        "Fix parser\n\nSigned-off-by: Zofia <zofia@example.com>\n",
+    );
+    let (ok, stdout, stderr) = s.lastlook(&["hook", "commit-msg", "msg.txt"]);
+    assert!(
+        ok,
+        "commit-msg must not block what git push allows: stdout={stdout} stderr={stderr}"
+    );
+
+    // Agent hook still checks personal email and blocks when email = "block".
+    let reason = s.deny_reason(
+        "Bash",
+        r#"gh pr comment 1 --body "Signed-off-by: Zofia <zofia@example.com>""#,
+    );
+    assert!(reason.contains("personal email"), "{reason}");
+}
+
+#[test]
+fn dynamic_gh_subcommands_and_shell_wrappers_are_handled() {
+    let s = Sandbox::own_repo("");
+    // Dynamic gh subcommands emit "not checked" instead of silence.
+    for (tool, cmd) in [
+        ("Bash", r#"gh $CMD --body "hi""#),
+        ("Bash", r#"gh pr $ACTION --body "hi""#),
+        ("PowerShell", r#"gh $cmd --body 'hi'"#),
+    ] {
+        let (user, _) = s.allowed_notice(tool, cmd);
+        assert!(user.to_lowercase().contains("not check"), "{cmd}: {user}");
+    }
+    // Shell wrappers (`bash -c`, `pwsh -Command`) inspect static inner gh commands.
+    s.deny_reason(
+        "Bash",
+        r#"bash -c 'gh pr create -t ok --body "/home/zofia/dev"'"#,
+    );
+    s.deny_reason(
+        "PowerShell",
+        r#"pwsh -Command "gh pr create -t ok --body '/home/zofia/dev'""#,
+    );
+}
