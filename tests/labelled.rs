@@ -17,8 +17,8 @@ use std::{
 use tempfile::TempDir;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
-/// Case IDs currently known to be wrong (miss or false alarm).
-/// Populated after measuring so regressions and fixes are both caught.
+/// Case IDs currently known to be wrong (miss, wrong finding, wrong strength, or false alarm).
+/// Cleared before measuring the expanded set; populated with reasons after the first run.
 const KNOWN_WRONG: &[&str] = &[];
 
 const PERSONAL_EMAIL: &str = "zofia.kowalska@home-mail.test";
@@ -66,18 +66,118 @@ impl Kind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Level {
+    Stops,
+    Warns,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Expect {
-    Warn,
+    Warn { finding: &'static str, level: Level },
     Quiet,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Score {
+    Found,
+    Clean,
+    Miss,
+    WrongFinding,
+    WrongStrength,
+    FalseAlarm,
+}
+
+impl Score {
+    fn label(&self) -> &'static str {
+        match self {
+            Score::Found => "FOUND",
+            Score::Clean => "CLEAN",
+            Score::Miss => "MISS",
+            Score::WrongFinding => "WRONG FINDING",
+            Score::WrongStrength => "WRONG STRENGTH",
+            Score::FalseAlarm => "FALSE ALARM",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Outcome {
+    /// True when the program exited non-zero or returned a hook `deny`.
+    stopped: bool,
+    /// True when any finding, warning, or personal-email notice was emitted.
+    warned: bool,
+    /// Text of stopping findings (above `Warnings:` for CLI, `permissionDecisionReason` for hook).
+    stops_text: String,
+    /// Text of warning findings (from `Warnings:` onward or personal-email line, or hook notice).
+    warns_text: String,
+    /// Full combined output for private-text leak checks.
+    raw: String,
+    /// True when LastLook reported gitleaks / secrets as not checked.
+    secrets_unchecked: bool,
+}
+
+fn score_case(expect: Expect, out: &Outcome) -> Score {
+    match expect {
+        Expect::Quiet => {
+            if out.stopped || out.warned {
+                Score::FalseAlarm
+            } else {
+                Score::Clean
+            }
+        }
+        Expect::Warn { finding, level } => {
+            if !out.stopped && !out.warned {
+                return Score::Miss;
+            }
+            let needle = finding.to_ascii_lowercase();
+            let in_stops = out.stopped && out.stops_text.to_ascii_lowercase().contains(&needle);
+            let in_warns = out.warned && out.warns_text.to_ascii_lowercase().contains(&needle);
+            match level {
+                Level::Stops => {
+                    if in_stops {
+                        Score::Found
+                    } else if in_warns {
+                        Score::WrongStrength
+                    } else {
+                        Score::WrongFinding
+                    }
+                }
+                Level::Warns => {
+                    if in_warns && !in_stops {
+                        Score::Found
+                    } else if in_stops {
+                        Score::WrongStrength
+                    } else {
+                        Score::WrongFinding
+                    }
+                }
+            }
+        }
+    }
+}
+
 enum Payload {
-    File { path: String, bytes: Vec<u8> },
+    File {
+        path: String,
+        bytes: Vec<u8>,
+    },
+    /// Added in commit 1, deleted in commit 2; push checks both commits.
+    AddedThenDeleted {
+        path: String,
+        bytes: Vec<u8>,
+    },
     CommitMessage(String),
-    CommitAuthor { name: String, email: String },
+    CommitAuthor {
+        name: String,
+        email: String,
+    },
     TagMessage(String),
     PublishedText(String),
-    Command { tool: &'static str, input: Value },
+    Command {
+        tool: &'static str,
+        input: Value,
+        files: Vec<(String, Vec<u8>)>,
+    },
 }
 
 struct Case {
@@ -95,6 +195,7 @@ impl Case {
     fn place(&self) -> &'static str {
         match &self.payload {
             Payload::File { .. } => "pushed file",
+            Payload::AddedThenDeleted { .. } => "pushed (added then deleted)",
             Payload::CommitMessage(_) => "commit message",
             Payload::CommitAuthor { .. } => "commit author",
             Payload::TagMessage(_) => "tag message",
@@ -156,8 +257,33 @@ fn fake_stripe_key() -> String {
     .concat()
 }
 
-fn utf16le(text: &str) -> Vec<u8> {
+fn fake_pem_private_key() -> String {
+    let hdr = ["-----BEGIN ", "RSA ", "PRIVATE ", "KEY-----"].concat();
+    let ftr = ["-----END ", "RSA ", "PRIVATE ", "KEY-----"].concat();
+    let line1 = "MIIEowIBAAKCAQEAv7x9K2mP4qR6sT8uV0wX2yZ4aB6cD8eF0gH2iJ4kL6mN8oP0";
+    let line2 = "qR2sT4uV6wX8yZ0aB2cD4eF6gH8iJ0kL2mN4oP6qR8sT0uV2wX4yZ6aB8cD0eF2g";
+    let line3 = "H4iJ6kL8mN0oP2qR4sT6uV8wX0yZ2aB4cD6eF8gH0iJ2kL4mN6oP8qR0sT2uV4wX";
+    format!("{hdr}\n{line1}\n{line2}\n{line3}\n{ftr}\n")
+}
+
+fn fake_pem_public_key() -> String {
+    let hdr = ["-----BEGIN ", "PUBLIC ", "KEY-----"].concat();
+    let ftr = ["-----END ", "PUBLIC ", "KEY-----"].concat();
+    let line1 = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAv7x9K2mP4qR6sT8uV0wX";
+    let line2 = "2yZ4aB6cD8eF0gH2iJ4kL6mN8oP0qR2sT4uV6wX8yZ0aB2cD4eF6gH8iJ0kL2mN4";
+    format!("{hdr}\n{line1}\n{line2}\n{ftr}\n")
+}
+
+fn utf16le_bom(text: &str) -> Vec<u8> {
     let mut out = vec![0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        out.extend(unit.to_le_bytes());
+    }
+    out
+}
+
+fn utf16le_no_bom(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() * 2);
     for unit in text.encode_utf16() {
         out.extend(unit.to_le_bytes());
     }
@@ -166,7 +292,7 @@ fn utf16le(text: &str) -> Vec<u8> {
 
 // --- Binary fixture builders (photos, Office, PDF) ---
 
-fn exif(latitude: Option<u32>, serial: Option<&[u8]>) -> Vec<u8> {
+fn exif(latitude: Option<u32>, serial: Option<&[u8]>, artist: Option<&[u8]>) -> Vec<u8> {
     let mut out = b"II*\0\x08\0\0\0".to_vec();
     let entry = |out: &mut Vec<u8>, tag: u16, kind: u16, count: u32, value: u32| {
         out.extend(tag.to_le_bytes());
@@ -175,6 +301,9 @@ fn exif(latitude: Option<u32>, serial: Option<&[u8]>) -> Vec<u8> {
         out.extend(value.to_le_bytes());
     };
     let mut count = 1u16; // Orientation
+    if artist.is_some() {
+        count += 1;
+    }
     if serial.is_some() {
         count += 1;
     }
@@ -185,7 +314,13 @@ fn exif(latitude: Option<u32>, serial: Option<&[u8]>) -> Vec<u8> {
     let mut tail: Vec<u8> = Vec::new();
     let mut gps_offset = 0u32;
     let mut exif_offset = 0u32;
+    let mut artist_offset = 0u32;
 
+    if let Some(name) = artist {
+        artist_offset = (8 + ifd_len + tail.len()) as u32;
+        tail.extend(name);
+        tail.push(0);
+    }
     if latitude.is_some() {
         gps_offset = (8 + ifd_len + tail.len()) as u32;
         let nums_offset = gps_offset + 2 + 2 * 12 + 4;
@@ -209,6 +344,9 @@ fn exif(latitude: Option<u32>, serial: Option<&[u8]>) -> Vec<u8> {
 
     out.extend(count.to_le_bytes());
     entry(&mut out, 0x0112, 3, 1, 6); // Orientation = 6
+    if let Some(name) = artist {
+        entry(&mut out, 0x013b, 2, (name.len() + 1) as u32, artist_offset);
+    }
     if serial.is_some() {
         entry(&mut out, 0x8769, 4, 1, exif_offset);
     }
@@ -276,6 +414,17 @@ fn webp(details: Option<&[u8]>) -> Vec<u8> {
     .concat()
 }
 
+fn heic_with_xmp_gps() -> Vec<u8> {
+    let xmp = br#"<x:xmpmeta><rdf:RDF><rdf:Description exif:GPSLatitude="51,30.0N"/></rdf:RDF></x:xmpmeta>"#;
+    let mut out = Vec::new();
+    out.extend(20_u32.to_be_bytes());
+    out.extend(b"ftypheic");
+    out.extend(0_u32.to_be_bytes());
+    out.extend(b"heic");
+    out.extend(xmp);
+    out
+}
+
 fn office(parts: &[(&str, &[u8])]) -> Vec<u8> {
     let mut zip = ZipWriter::new(std::io::Cursor::new(vec![]));
     for (name, body) in [("[Content_Types].xml", b"<Types/>".as_slice())]
@@ -327,6 +476,16 @@ fn pdf_annot(subtype: &str, text: &str) -> Vec<u8> {
     })
 }
 
+fn embedded_file_spec(doc: &mut Document) -> lopdf::Object {
+    let f = doc.add_object(Stream::new(dictionary! {}, b"attached".to_vec()));
+    doc.add_object(dictionary! {
+        "Type" => "Filespec",
+        "F" => text_string("extra.txt"),
+        "EF" => dictionary! { "F" => f },
+    })
+    .into()
+}
+
 fn file_case(id: &'static str, kind: Kind, expect: Expect, path: &str, body: &[u8]) -> Case {
     Case {
         id,
@@ -341,6 +500,10 @@ fn file_case(id: &'static str, kind: Kind, expect: Expect, path: &str, body: &[u
     }
 }
 
+fn warn(finding: &'static str, level: Level) -> Expect {
+    Expect::Warn { finding, level }
+}
+
 fn build_cases() -> Vec<Case> {
     let pat = fake_gh_pat();
     let pat_placeholder = fake_gh_placeholder();
@@ -348,17 +511,32 @@ fn build_cases() -> Vec<Case> {
     let aws_example = fake_aws_example();
     let slack = fake_slack_token();
     let stripe = fake_stripe_key();
+    let pem_private = fake_pem_private_key();
+    let pem_public = fake_pem_public_key();
     let bash = |cmd: String| Payload::Command {
         tool: "Bash",
         input: serde_json::json!({ "command": cmd }),
+        files: vec![],
     };
+    let long_minified = format!(
+        "var a={};var p='/home/zofia/bundle.js';var b={};",
+        "\"x\",".repeat(300),
+        "\"y\",".repeat(300)
+    );
+    let long_base64 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\n";
+    let base64_blob = format!(
+        "{}\n",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".repeat(4)
+    );
+    let gps_exif = exif(Some(51), None, None);
+    let gps_jpg = jpeg(&gps_exif);
 
     vec![
-        // --- AI credit (16: 8 warn, 8 quiet) ---
+        // --- AI credit (original 16 + 7 new = 23) ---
         Case {
             id: "credit-01",
             kind: Kind::AiCredit,
-            expect: Expect::Warn,
+            expect: warn("is credited", Level::Stops),
             user: "zofia",
             private_hint: None,
             payload: Payload::CommitMessage(
@@ -368,7 +546,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "credit-02",
             kind: Kind::AiCredit,
-            expect: Expect::Warn,
+            expect: warn("is credited", Level::Stops),
             user: "zofia",
             private_hint: None,
             payload: Payload::CommitMessage(
@@ -379,7 +557,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "credit-03",
             kind: Kind::AiCredit,
-            expect: Expect::Warn,
+            expect: warn("is credited", Level::Stops),
             user: "zofia",
             private_hint: None,
             payload: Payload::CommitMessage(
@@ -389,7 +567,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "credit-04",
             kind: Kind::AiCredit,
-            expect: Expect::Warn,
+            expect: warn("is credited", Level::Stops),
             user: "zofia",
             private_hint: None,
             payload: Payload::CommitMessage(
@@ -399,7 +577,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "credit-05",
             kind: Kind::AiCredit,
-            expect: Expect::Warn,
+            expect: warn("is credited", Level::Stops),
             user: "zofia",
             private_hint: None,
             payload: Payload::CommitMessage(
@@ -409,7 +587,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "credit-06",
             kind: Kind::AiCredit,
-            expect: Expect::Warn,
+            expect: warn("is credited", Level::Stops),
             user: "zofia",
             private_hint: None,
             payload: Payload::PublishedText("Fix bug\n\nGenerated with Claude Code\n".into()),
@@ -417,7 +595,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "credit-07",
             kind: Kind::AiCredit,
-            expect: Expect::Warn,
+            expect: warn("is credited", Level::Stops),
             user: "zofia",
             private_hint: None,
             payload: bash(
@@ -428,7 +606,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "credit-08",
             kind: Kind::AiCredit,
-            expect: Expect::Warn,
+            expect: warn("is credited", Level::Stops),
             user: "zofia",
             private_hint: None,
             payload: Payload::CommitAuthor {
@@ -502,12 +680,84 @@ fn build_cases() -> Vec<Case> {
             private_hint: None,
             payload: bash("gh pr view 12 --comments".into()),
         },
+        // New harder AI credit cases
+        Case {
+            id: "credit-17",
+            kind: Kind::AiCredit,
+            expect: warn("is credited", Level::Stops),
+            user: "zofia",
+            private_hint: None,
+            payload: Payload::CommitMessage(
+                "Add test\n\nCo-authored-by: Aider <aider@aider.chat>".into(),
+            ),
+        },
+        Case {
+            id: "credit-18",
+            kind: Kind::AiCredit,
+            expect: warn("is credited", Level::Stops),
+            user: "zofia",
+            private_hint: None,
+            payload: Payload::CommitMessage(
+                "Refactor\n\nCo-authored-by: Gemini <noreply@google.com>".into(),
+            ),
+        },
+        Case {
+            id: "credit-19",
+            kind: Kind::AiCredit,
+            expect: warn("is credited", Level::Stops),
+            user: "zofia",
+            private_hint: None,
+            payload: Payload::CommitMessage(
+                "Fix bug\n\nCO-AUTHORED-BY: CLAUDE <noreply@anthropic.com>".into(),
+            ),
+        },
+        Case {
+            id: "credit-20",
+            kind: Kind::AiCredit,
+            expect: warn("is credited", Level::Stops),
+            user: "zofia",
+            private_hint: None,
+            payload: Payload::CommitMessage(
+                "Update README\n\n  \u{1F916} Generated with Claude Code".into(),
+            ),
+        },
+        Case {
+            id: "credit-21",
+            kind: Kind::AiCredit,
+            expect: Expect::Quiet,
+            user: "zofia",
+            private_hint: None,
+            payload: Payload::CommitMessage(
+                "Pair work\n\nCo-authored-by: Claude Example <claude@example.com>".into(),
+            ),
+        },
+        Case {
+            id: "credit-22",
+            kind: Kind::AiCredit,
+            expect: Expect::Quiet,
+            user: "zofia",
+            private_hint: None,
+            payload: Payload::CommitMessage(
+                "Docs: explain why \"Generated with Claude Code\" is flagged".into(),
+            ),
+        },
+        Case {
+            id: "credit-23",
+            kind: Kind::AiCredit,
+            expect: Expect::Quiet,
+            user: "zofia",
+            private_hint: None,
+            payload: Payload::PublishedText(
+                "commit e1359f8\nAuthor: Alex Example <alex@example.com>\nDate: Fri Dec 25 2026\n\n    Fix parser\n"
+                    .into(),
+            ),
+        },
 
-        // --- Paths (14: 7 warn, 7 quiet) ---
+        // --- Paths (original 14 + 21 new = 35) ---
         Case {
             id: "path-01",
             kind: Kind::Paths,
-            expect: Expect::Warn,
+            expect: warn("Your username in a path", Level::Stops),
             user: "zofia",
             private_hint: Some("Users\\zofia".into()),
             payload: Payload::File {
@@ -518,7 +768,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "path-02",
             kind: Kind::Paths,
-            expect: Expect::Warn,
+            expect: warn("Your username in a path", Level::Stops),
             user: "zofia",
             private_hint: Some("/home/zofia".into()),
             payload: Payload::File {
@@ -529,7 +779,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "path-03",
             kind: Kind::Paths,
-            expect: Expect::Warn,
+            expect: warn("Your username in a path", Level::Stops),
             user: "zofia",
             private_hint: Some("/Users/zofia".into()),
             payload: Payload::File {
@@ -540,18 +790,18 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "path-04",
             kind: Kind::Paths,
-            expect: Expect::Warn,
+            expect: warn("Your username in a path", Level::Stops),
             user: "zofia",
             private_hint: Some("Users\\zofia".into()),
             payload: Payload::File {
                 path: "out.log".into(),
-                bytes: utf16le("Error in C:\\Users\\zofia\\secret\\log.txt\r\n"),
+                bytes: utf16le_bom("Error in C:\\Users\\zofia\\secret\\log.txt\r\n"),
             },
         },
         Case {
             id: "path-05",
             kind: Kind::Paths,
-            expect: Expect::Warn,
+            expect: warn("Your username in a path", Level::Stops),
             user: "zofia",
             private_hint: Some("Users/zofia".into()),
             payload: Payload::File {
@@ -562,7 +812,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "path-06",
             kind: Kind::Paths,
-            expect: Expect::Warn,
+            expect: warn("Your username in a path", Level::Stops),
             user: "zofia",
             private_hint: Some("/home/zofia".into()),
             payload: Payload::CommitMessage("Move config from /home/zofia/app".into()),
@@ -570,7 +820,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "path-07",
             kind: Kind::Paths,
-            expect: Expect::Warn,
+            expect: warn("Your username in a path", Level::Stops),
             user: "zofia",
             private_hint: Some("/home/zofia".into()),
             payload: bash(
@@ -633,14 +883,271 @@ fn build_cases() -> Vec<Case> {
                 "gh pr create --title \"Docs\" --body \"See /home/user/docs for setup\"".into(),
             ),
         },
+        // New harder path cases
+        Case {
+            id: "path-15",
+            kind: Kind::Paths,
+            expect: warn("Your username in a path", Level::Stops),
+            user: "zofia",
+            private_hint: Some("/home/zofia".into()),
+            payload: Payload::AddedThenDeleted {
+                path: "temp.txt".into(),
+                bytes: b"dir=/home/zofia/private\n".to_vec(),
+            },
+        },
+        Case {
+            id: "path-16",
+            kind: Kind::Paths,
+            expect: warn("Your username in a path", Level::Stops),
+            user: "zofia",
+            private_hint: Some("Users\\zofia".into()),
+            payload: Payload::File {
+                path: "no-bom.log".into(),
+                bytes: utf16le_no_bom("Log from C:\\Users\\zofia\\app\r\n"),
+            },
+        },
+        Case {
+            id: "path-17",
+            kind: Kind::Paths,
+            expect: warn("Your username in a path", Level::Stops),
+            user: "zofia",
+            private_hint: Some("Users\\\\zofia".into()),
+            payload: Payload::File {
+                path: "settings.json".into(),
+                bytes: b"{\"root\":\"C:\\\\Users\\\\zofia\\\\app\"}\n".to_vec(),
+            },
+        },
+        Case {
+            id: "path-18",
+            kind: Kind::Paths,
+            expect: warn("Your username in a path", Level::Stops),
+            user: "zofia",
+            private_hint: Some("Users/zofia".into()),
+            payload: Payload::File {
+                path: "link.md".into(),
+                bytes: b"See file:///C:/Users/zofia/app/index.html\n".to_vec(),
+            },
+        },
+        Case {
+            id: "path-19",
+            kind: Kind::Paths,
+            expect: warn("Your username in a path", Level::Stops),
+            user: "zofia",
+            private_hint: Some("/c/Users/zofia".into()),
+            payload: Payload::File {
+                path: "gitbash.sh".into(),
+                bytes: b"cd /c/Users/zofia/app\n".to_vec(),
+            },
+        },
+        Case {
+            id: "path-20",
+            kind: Kind::Paths,
+            expect: warn("Your username in a path", Level::Stops),
+            user: "zofia",
+            private_hint: Some("/mnt/c/Users/zofia".into()),
+            payload: Payload::File {
+                path: "wsl.sh".into(),
+                bytes: b"cd /mnt/c/Users/zofia/app\n".to_vec(),
+            },
+        },
+        Case {
+            id: "path-21",
+            kind: Kind::Paths,
+            expect: warn("Your username in a path", Level::Stops),
+            user: "zofia",
+            private_hint: Some("users\\ZOFIA".into()),
+            payload: Payload::File {
+                path: "upper.txt".into(),
+                bytes: b"path = c:\\users\\ZOFIA\\dev\n".to_vec(),
+            },
+        },
+        Case {
+            id: "path-22",
+            kind: Kind::Paths,
+            expect: warn("Your username in a path", Level::Stops),
+            user: "zofia",
+            private_hint: Some("/home/zofia".into()),
+            payload: Payload::File {
+                path: "eol.txt".into(),
+                bytes: b"HOME=/home/zofia\n".to_vec(),
+            },
+        },
+        Case {
+            id: "path-23",
+            kind: Kind::Paths,
+            expect: warn("Your username in a path", Level::Stops),
+            user: "zofia.kowalska",
+            private_hint: Some("zofia.kowalska".into()),
+            payload: Payload::File {
+                path: "dotuser.txt".into(),
+                bytes: b"C:\\Users\\zofia.kowalska\\app\n".to_vec(),
+            },
+        },
+        Case {
+            id: "path-24",
+            kind: Kind::Paths,
+            expect: warn("Your username in a path", Level::Stops),
+            user: "Zofia Kowalska",
+            private_hint: Some("Zofia Kowalska".into()),
+            payload: Payload::File {
+                path: "spaceuser.txt".into(),
+                bytes: b"C:\\Users\\Zofia Kowalska\\app\n".to_vec(),
+            },
+        },
+        Case {
+            id: "path-25",
+            kind: Kind::Paths,
+            expect: warn("Your username in a path", Level::Stops),
+            user: "zofia",
+            private_hint: Some("/home/zofia".into()),
+            payload: Payload::File {
+                path: "bundle.min.js".into(),
+                bytes: long_minified.into_bytes(),
+            },
+        },
+        Case {
+            id: "path-26",
+            kind: Kind::Paths,
+            expect: warn("Your username in a path", Level::Stops),
+            user: "zofia",
+            private_hint: Some("/home/zofia".into()),
+            payload: Payload::File {
+                path: "analysis.ipynb".into(),
+                bytes: br#"{"cells":[{"cell_type":"code","source":["df = read('/home/zofia/data.csv')\n"]}]}"#
+                    .to_vec(),
+            },
+        },
+        Case {
+            id: "path-27",
+            kind: Kind::Paths,
+            expect: warn("Your username in a path", Level::Stops),
+            user: "zofia",
+            private_hint: Some("/Users/zofia".into()),
+            payload: Payload::File {
+                path: "trace.txt".into(),
+                bytes: b"Error: boom\n    at main (/Users/zofia/app/src/index.js:12:4)\n".to_vec(),
+            },
+        },
+        Case {
+            id: "path-28",
+            kind: Kind::Paths,
+            expect: warn("Your username in a path", Level::Stops),
+            user: "zofia",
+            private_hint: Some("/home/zofia".into()),
+            payload: Payload::Command {
+                tool: "Bash",
+                input: serde_json::json!({ "command": "gh pr create --title \"Fix\" --body-file pr_body.md" }),
+                files: vec![("pr_body.md".into(), b"Repro: /home/zofia/app\n".to_vec())],
+            },
+        },
+        Case {
+            id: "path-29",
+            kind: Kind::Paths,
+            expect: warn("Your username in a path", Level::Stops),
+            user: "zofia",
+            private_hint: Some("/home/zofia".into()),
+            payload: bash(
+                "gh pr create --title \"Fix\" --body-file - <<'EOF'\nRepro: /home/zofia/app\nEOF"
+                    .into(),
+            ),
+        },
+        Case {
+            id: "path-30",
+            kind: Kind::Paths,
+            expect: warn("Your username in a path", Level::Stops),
+            user: "zofia",
+            private_hint: Some("Users\\zofia".into()),
+            payload: Payload::Command {
+                tool: "PowerShell",
+                input: serde_json::json!({
+                    "command": "gh pr create --title \"Fix\" --body \"See C:\\Users\\zofia\\app\""
+                }),
+                files: vec![],
+            },
+        },
+        file_case(
+            "path-31",
+            Kind::Paths,
+            Expect::Quiet,
+            "docs/other.md",
+            b"Folder: /home/zofiawski/app\n",
+        ),
+        Case {
+            id: "path-32",
+            kind: Kind::Paths,
+            expect: Expect::Quiet,
+            user: "grace",
+            private_hint: None,
+            payload: Payload::File {
+                path: "docs/prose.md".into(),
+                bytes: b"She handled the error with grace and poise.\n".to_vec(),
+            },
+        },
+        file_case(
+            "path-33",
+            Kind::Paths,
+            Expect::Quiet,
+            "docs/ubuntu.md",
+            b"Default dir: /home/ubuntu/app\n",
+        ),
+        file_case(
+            "path-34",
+            Kind::Paths,
+            Expect::Quiet,
+            "docs/shared.md",
+            b"Shared macOS folder: /Users/Shared/app\n",
+        ),
+        file_case(
+            "path-35",
+            Kind::Paths,
+            Expect::Quiet,
+            "docs/public.md",
+            b"Public Windows folder: C:\\Users\\Public\\app\n",
+        ),
 
-        // --- File names (10: 5 warn, 5 quiet) ---
-        file_case("name-01", Kind::FileNames, Expect::Warn, "notes-zofia.txt", b"hi\n"),
-        file_case("name-02", Kind::FileNames, Expect::Warn, "zofia/todo.txt", b"hi\n"),
-        file_case("name-03", Kind::FileNames, Expect::Warn, "backup_Zofia_2026.txt", b"hi\n"),
-        file_case("name-04", Kind::FileNames, Expect::Warn, "docs/zofia-setup.md", b"hi\n"),
-        file_case("name-05", Kind::FileNames, Expect::Warn, "config.zofia.toml", b"a = 1\n"),
-        file_case("name-06", Kind::FileNames, Expect::Quiet, "docs/alex-notes.txt", b"hi\n"),
+        // --- File names (original 10 + 1 new = 11) ---
+        file_case(
+            "name-01",
+            Kind::FileNames,
+            warn("Your username in a file name", Level::Warns),
+            "notes-zofia.txt",
+            b"hi\n",
+        ),
+        file_case(
+            "name-02",
+            Kind::FileNames,
+            warn("Your username in a folder name", Level::Warns),
+            "zofia/todo.txt",
+            b"hi\n",
+        ),
+        file_case(
+            "name-03",
+            Kind::FileNames,
+            warn("Your username in a file name", Level::Warns),
+            "backup_Zofia_2026.txt",
+            b"hi\n",
+        ),
+        file_case(
+            "name-04",
+            Kind::FileNames,
+            warn("Your username in a file name", Level::Warns),
+            "docs/zofia-setup.md",
+            b"hi\n",
+        ),
+        file_case(
+            "name-05",
+            Kind::FileNames,
+            warn("Your username in a file name", Level::Warns),
+            "config.zofia.toml",
+            b"a = 1\n",
+        ),
+        file_case(
+            "name-06",
+            Kind::FileNames,
+            Expect::Quiet,
+            "docs/alex-notes.txt",
+            b"hi\n",
+        ),
         file_case(
             "name-07",
             Kind::FileNames,
@@ -648,7 +1155,13 @@ fn build_cases() -> Vec<Case> {
             "docs/mark-and-grace.md",
             b"Will may rose to bill the grace mark.\n",
         ),
-        file_case("name-08", Kind::FileNames, Expect::Quiet, "docs/sofia-design.md", b"hi\n"),
+        file_case(
+            "name-08",
+            Kind::FileNames,
+            Expect::Quiet,
+            "docs/sofia-design.md",
+            b"hi\n",
+        ),
         Case {
             id: "name-09",
             kind: Kind::FileNames,
@@ -671,32 +1184,133 @@ fn build_cases() -> Vec<Case> {
                 bytes: b"hi\n".to_vec(),
             },
         },
+        file_case(
+            "name-11",
+            Kind::FileNames,
+            Expect::Quiet,
+            "docs/zofiawski-notes.md",
+            b"hi\n",
+        ),
 
-        // --- Private files (12: 6 warn, 6 quiet) ---
-        file_case("priv-01", Kind::PrivateFiles, Expect::Warn, ".env", b"APP_MODE=local\n"),
-        file_case("priv-02", Kind::PrivateFiles, Expect::Warn, "config/.env.local", b"PORT=3000\n"),
-        file_case("priv-03", Kind::PrivateFiles, Expect::Warn, "keys/id_rsa", b"placeholder\n"),
-        file_case("priv-04", Kind::PrivateFiles, Expect::Warn, "keys/id_ed25519", b"placeholder\n"),
+        // --- Private files (original 12 + 4 new = 16) ---
+        file_case(
+            "priv-01",
+            Kind::PrivateFiles,
+            warn(".env file", Level::Warns),
+            ".env",
+            b"APP_MODE=local\n",
+        ),
+        file_case(
+            "priv-02",
+            Kind::PrivateFiles,
+            warn(".env file", Level::Warns),
+            "config/.env.local",
+            b"PORT=3000\n",
+        ),
+        file_case(
+            "priv-03",
+            Kind::PrivateFiles,
+            warn("Private key file", Level::Warns),
+            "keys/id_rsa",
+            b"placeholder\n",
+        ),
+        file_case(
+            "priv-04",
+            Kind::PrivateFiles,
+            warn("Private key file", Level::Warns),
+            "keys/id_ed25519",
+            b"placeholder\n",
+        ),
         file_case(
             "priv-05",
             Kind::PrivateFiles,
-            Expect::Warn,
+            warn("Personal AI assistant settings", Level::Warns),
             ".claude/settings.local.json",
             b"{\"permissions\":{}}\n",
         ),
-        file_case("priv-06", Kind::PrivateFiles, Expect::Warn, ".codex/auth.json", b"{\"ok\":true}\n"),
-        file_case("priv-07", Kind::PrivateFiles, Expect::Quiet, ".env.example", b"PORT=3000\n"),
-        file_case("priv-08", Kind::PrivateFiles, Expect::Quiet, ".env.sample", b"PORT=3000\n"),
-        file_case("priv-09", Kind::PrivateFiles, Expect::Quiet, "CLAUDE.md", b"# Guidelines\n"),
-        file_case("priv-10", Kind::PrivateFiles, Expect::Quiet, "AGENTS.md", b"# Guidelines\n"),
-        file_case("priv-11", Kind::PrivateFiles, Expect::Quiet, "keys/id_rsa.pub", b"ssh-rsa AAA example\n"),
-        file_case("priv-12", Kind::PrivateFiles, Expect::Quiet, "docs/dotenv-guide.md", b"Use .env locally\n"),
+        file_case(
+            "priv-06",
+            Kind::PrivateFiles,
+            warn("AI assistant sign-in", Level::Warns),
+            ".codex/auth.json",
+            b"{\"ok\":true}\n",
+        ),
+        file_case(
+            "priv-07",
+            Kind::PrivateFiles,
+            Expect::Quiet,
+            ".env.example",
+            b"PORT=3000\n",
+        ),
+        file_case(
+            "priv-08",
+            Kind::PrivateFiles,
+            Expect::Quiet,
+            ".env.sample",
+            b"PORT=3000\n",
+        ),
+        file_case(
+            "priv-09",
+            Kind::PrivateFiles,
+            Expect::Quiet,
+            "CLAUDE.md",
+            b"# Guidelines\n",
+        ),
+        file_case(
+            "priv-10",
+            Kind::PrivateFiles,
+            Expect::Quiet,
+            "AGENTS.md",
+            b"# Guidelines\n",
+        ),
+        file_case(
+            "priv-11",
+            Kind::PrivateFiles,
+            Expect::Quiet,
+            "keys/id_rsa.pub",
+            b"ssh-rsa AAA example\n",
+        ),
+        file_case(
+            "priv-12",
+            Kind::PrivateFiles,
+            Expect::Quiet,
+            "docs/dotenv-guide.md",
+            b"Use .env locally\n",
+        ),
+        file_case(
+            "priv-13",
+            Kind::PrivateFiles,
+            warn("AI assistant chat history", Level::Warns),
+            ".claude/history.jsonl",
+            b"{\"display\":\"hi\"}\n",
+        ),
+        file_case(
+            "priv-14",
+            Kind::PrivateFiles,
+            warn("AI assistant chat history", Level::Warns),
+            ".codex/history.jsonl",
+            b"{\"display\":\"hi\"}\n",
+        ),
+        file_case(
+            "priv-15",
+            Kind::PrivateFiles,
+            warn(".env file", Level::Warns),
+            ".env.production",
+            b"NODE_ENV=production\n",
+        ),
+        file_case(
+            "priv-16",
+            Kind::PrivateFiles,
+            Expect::Quiet,
+            ".env.template",
+            b"PORT=3000\n",
+        ),
 
-        // --- Email (16: 8 warn, 8 quiet) ---
+        // --- Email (original 16 + 5 new = 21) ---
         Case {
             id: "email-01",
             kind: Kind::Email,
-            expect: Expect::Warn,
+            expect: warn("personal email", Level::Warns),
             user: "zofia",
             private_hint: Some(PERSONAL_EMAIL.into()),
             payload: Payload::CommitAuthor {
@@ -707,7 +1321,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "email-02",
             kind: Kind::Email,
-            expect: Expect::Warn,
+            expect: warn("personal email", Level::Warns),
             user: "zofia",
             private_hint: Some(PERSONAL_EMAIL.into()),
             payload: Payload::File {
@@ -718,7 +1332,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "email-03",
             kind: Kind::Email,
-            expect: Expect::Warn,
+            expect: warn("personal email", Level::Warns),
             user: "zofia",
             private_hint: Some(PERSONAL_EMAIL.into()),
             payload: Payload::File {
@@ -729,7 +1343,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "email-04",
             kind: Kind::Email,
-            expect: Expect::Warn,
+            expect: warn("personal email", Level::Warns),
             user: "zofia",
             private_hint: Some(PERSONAL_EMAIL.into()),
             payload: Payload::CommitMessage(format!("Reply to {PERSONAL_EMAIL}")),
@@ -737,7 +1351,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "email-05",
             kind: Kind::Email,
-            expect: Expect::Warn,
+            expect: warn("personal email", Level::Warns),
             user: "zofia",
             private_hint: Some(PERSONAL_EMAIL.into()),
             payload: Payload::TagMessage(format!("Release notes: contact {PERSONAL_EMAIL}")),
@@ -745,7 +1359,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "email-06",
             kind: Kind::Email,
-            expect: Expect::Warn,
+            expect: warn("personal email", Level::Warns),
             user: "zofia",
             private_hint: Some(PERSONAL_EMAIL.into()),
             payload: Payload::PublishedText(format!("Reach me at {PERSONAL_EMAIL}\n")),
@@ -753,7 +1367,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "email-07",
             kind: Kind::Email,
-            expect: Expect::Warn,
+            expect: warn("personal email", Level::Warns),
             user: "zofia",
             private_hint: Some(PERSONAL_EMAIL.into()),
             payload: bash(format!("gh pr comment 7 --body \"Email {PERSONAL_EMAIL}\"")),
@@ -761,7 +1375,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "email-08",
             kind: Kind::Email,
-            expect: Expect::Warn,
+            expect: warn("personal email", Level::Warns),
             user: "zofia",
             private_hint: Some(PERSONAL_EMAIL.into()),
             payload: Payload::File {
@@ -822,7 +1436,9 @@ fn build_cases() -> Vec<Case> {
             expect: Expect::Quiet,
             user: "zofia",
             private_hint: None,
-            payload: Payload::CommitMessage(format!("Fix typo\n\nSigned-off-by: Zofia <{PERSONAL_EMAIL}>")),
+            payload: Payload::CommitMessage(format!(
+                "Fix typo\n\nSigned-off-by: Zofia <{PERSONAL_EMAIL}>"
+            )),
         },
         file_case(
             "email-16",
@@ -831,43 +1447,166 @@ fn build_cases() -> Vec<Case> {
             "docs/support.md",
             b"support@example.org and noreply@example.com\n",
         ),
+        // New harder email cases
+        Case {
+            id: "email-17",
+            kind: Kind::Email,
+            expect: warn("personal email", Level::Warns),
+            user: "zofia",
+            private_hint: Some(PERSONAL_EMAIL.into()),
+            payload: Payload::File {
+                path: "contact.json".into(),
+                bytes: format!("{{\"contact\":\"{PERSONAL_EMAIL}\"}}\n").into_bytes(),
+            },
+        },
+        Case {
+            id: "email-18",
+            kind: Kind::Email,
+            expect: warn("personal email", Level::Warns),
+            user: "zofia",
+            private_hint: Some(PERSONAL_EMAIL.into()),
+            payload: Payload::File {
+                path: "link.html".into(),
+                bytes: b"<a href=\"mailto:zofia.kowalska%40home-mail.test\">Mail</a>\n".to_vec(),
+            },
+        },
+        Case {
+            id: "email-19",
+            kind: Kind::Email,
+            expect: warn("personal email", Level::Warns),
+            user: "zofia",
+            private_hint: Some(PERSONAL_EMAIL.into()),
+            payload: Payload::File {
+                path: "quoted.txt".into(),
+                bytes: format!("owner = \"{PERSONAL_EMAIL}\"\n").into_bytes(),
+            },
+        },
+        file_case(
+            "email-20",
+            Kind::Email,
+            Expect::Quiet,
+            "docs/team.md",
+            b"Colleague: colleague@home-mail.test\n",
+        ),
+        file_case(
+            "email-21",
+            Kind::Email,
+            Expect::Quiet,
+            "docs/other-email.md",
+            format!("Alias: not-{PERSONAL_EMAIL}\n").as_bytes(),
+        ),
 
-        // --- Photos (8: 4 warn, 4 quiet) ---
-        file_case("photo-01", Kind::Photos, Expect::Warn, "trip.jpg", &jpeg(&exif(Some(51), None))),
-        file_case("photo-02", Kind::Photos, Expect::Warn, "shot.png", &png(&[(b"eXIf", &exif(Some(51), None))])),
-        file_case("photo-03", Kind::Photos, Expect::Warn, "pic.webp", &webp(Some(&exif(Some(51), None)))),
-        file_case("photo-04", Kind::Photos, Expect::Warn, "camera.jpg", &jpeg(&exif(None, Some(b"SN98765")))),
-        file_case("photo-05", Kind::Photos, Expect::Quiet, "clean.jpg", &jpeg(&exif(None, None))),
+        // --- Photos (original 8 + 3 new = 11) ---
+        file_case(
+            "photo-01",
+            Kind::Photos,
+            warn("Location where a photo was taken", Level::Stops),
+            "trip.jpg",
+            &gps_jpg,
+        ),
+        file_case(
+            "photo-02",
+            Kind::Photos,
+            warn("Location where a photo was taken", Level::Stops),
+            "shot.png",
+            &png(&[(b"eXIf", &gps_exif)]),
+        ),
+        file_case(
+            "photo-03",
+            Kind::Photos,
+            warn("Location where a photo was taken", Level::Stops),
+            "pic.webp",
+            &webp(Some(&gps_exif)),
+        ),
+        file_case(
+            "photo-04",
+            Kind::Photos,
+            warn("Camera serial number", Level::Warns),
+            "camera.jpg",
+            &jpeg(&exif(None, Some(b"SN98765"), None)),
+        ),
+        file_case(
+            "photo-05",
+            Kind::Photos,
+            Expect::Quiet,
+            "clean.jpg",
+            &jpeg(&exif(None, None, None)),
+        ),
         file_case("photo-06", Kind::Photos, Expect::Quiet, "clean.png", &png(&[])),
-        file_case("photo-07", Kind::Photos, Expect::Quiet, "clean.webp", &webp(None)),
-        file_case("photo-08", Kind::Photos, Expect::Quiet, "icon.png", &png(&[(b"sRGB", &[0])])),
+        file_case(
+            "photo-07",
+            Kind::Photos,
+            Expect::Quiet,
+            "clean.webp",
+            &webp(None),
+        ),
+        file_case(
+            "photo-08",
+            Kind::Photos,
+            Expect::Quiet,
+            "icon.png",
+            &png(&[(b"sRGB", &[0])]),
+        ),
+        file_case(
+            "photo-09",
+            Kind::Photos,
+            warn("Location where a photo was taken", Level::Stops),
+            "scan.tif",
+            &gps_exif,
+        ),
+        file_case(
+            "photo-10",
+            Kind::Photos,
+            warn("Location where a photo was taken", Level::Stops),
+            "phone.heic",
+            &heic_with_xmp_gps(),
+        ),
+        file_case(
+            "photo-11",
+            Kind::Photos,
+            warn("Name saved in a photo", Level::Warns),
+            "portrait.jpg",
+            &jpeg(&exif(None, None, Some(b"Zofia Kowalska"))),
+        ),
 
-        // --- Office (10: 5 warn, 5 quiet) ---
-        file_case("office-01", Kind::Office, Expect::Warn, "draft.docx", &word("<w:ins><w:r><w:t>added</w:t></w:r></w:ins>")),
+        // --- Office (original 10 + 4 new = 14) ---
+        file_case(
+            "office-01",
+            Kind::Office,
+            warn("Tracked changes", Level::Stops),
+            "draft.docx",
+            &word("<w:ins><w:r><w:t>added</w:t></w:r></w:ins>"),
+        ),
         file_case(
             "office-02",
             Kind::Office,
-            Expect::Warn,
+            warn("Comments", Level::Stops),
             "review.docx",
             &office(&[
                 ("word/document.xml", b"<w:document/>"),
-                ("word/comments.xml", b"<w:comments><w:comment><w:p><w:r><w:t>check</w:t></w:r></w:p></w:comment></w:comments>"),
+                (
+                    "word/comments.xml",
+                    b"<w:comments><w:comment><w:p><w:r><w:t>check</w:t></w:r></w:p></w:comment></w:comments>",
+                ),
             ]),
         ),
         file_case(
             "office-03",
             Kind::Office,
-            Expect::Warn,
+            warn("Author name", Level::Warns),
             "report.docx",
             &office(&[
                 ("word/document.xml", b"<w:document/>"),
-                ("docProps/core.xml", b"<cp:coreProperties><dc:creator>Zofia</dc:creator></cp:coreProperties>"),
+                (
+                    "docProps/core.xml",
+                    b"<cp:coreProperties><dc:creator>Zofia</dc:creator></cp:coreProperties>",
+                ),
             ]),
         ),
         file_case(
             "office-04",
             Kind::Office,
-            Expect::Warn,
+            warn("Hidden sheet or slide", Level::Warns),
             "data.xlsx",
             &office(&[(
                 "xl/workbook.xml",
@@ -877,14 +1616,23 @@ fn build_cases() -> Vec<Case> {
         file_case(
             "office-05",
             Kind::Office,
-            Expect::Warn,
+            warn("Speaker notes", Level::Warns),
             "deck.pptx",
             &office(&[
                 ("ppt/slides/slide1.xml", b"<p:sld/>"),
-                ("ppt/notesSlides/notesSlide1.xml", b"<p:notes><a:t>remind team</a:t></p:notes>"),
+                (
+                    "ppt/notesSlides/notesSlide1.xml",
+                    b"<p:notes><a:t>remind team</a:t></p:notes>",
+                ),
             ]),
         ),
-        file_case("office-06", Kind::Office, Expect::Quiet, "clean.docx", &word("<w:r><w:t>hello</w:t></w:r>")),
+        file_case(
+            "office-06",
+            Kind::Office,
+            Expect::Quiet,
+            "clean.docx",
+            &word("<w:r><w:t>hello</w:t></w:r>"),
+        ),
         file_case(
             "office-07",
             Kind::Office,
@@ -916,17 +1664,67 @@ fn build_cases() -> Vec<Case> {
             "readme.docx",
             &office(&[
                 ("word/document.xml", b"<w:document/>"),
-                ("docProps/core.xml", b"<cp:coreProperties><dc:creator></dc:creator></cp:coreProperties>"),
+                (
+                    "docProps/core.xml",
+                    b"<cp:coreProperties><dc:creator></dc:creator></cp:coreProperties>",
+                ),
             ]),
         ),
+        file_case(
+            "office-11",
+            Kind::Office,
+            warn("Hidden text", Level::Stops),
+            "hidden.docx",
+            &word("<w:r><w:rPr><w:vanish/></w:rPr><w:t>secret</w:t></w:r>"),
+        ),
+        Case {
+            id: "office-12",
+            kind: Kind::Office,
+            expect: warn("Your username in a path", Level::Stops),
+            user: "zofia",
+            private_hint: Some("/home/zofia".into()),
+            payload: Payload::File {
+                path: "paths.docx".into(),
+                bytes: word("<w:r><w:t>See /home/zofia/docs</w:t></w:r>"),
+            },
+        },
+        file_case(
+            "office-13",
+            Kind::Office,
+            warn("Location where a photo was taken", Level::Stops),
+            "pic.docx",
+            &office(&[
+                ("word/document.xml", b"<w:document/>"),
+                ("word/media/image1.jpg", &gps_jpg),
+            ]),
+        ),
+        file_case(
+            "office-14",
+            Kind::Office,
+            warn("Hidden sheet or slide", Level::Warns),
+            "hidden.pptx",
+            &office(&[("ppt/slides/slide1.xml", br#"<p:sld show="0"/>"#)]),
+        ),
 
-        // --- PDF (8: 4 warn, 4 quiet) ---
-        file_case("pdf-01", Kind::Pdf, Expect::Warn, "review.pdf", &pdf_annot("Text", "note here")),
-        file_case("pdf-02", Kind::Pdf, Expect::Warn, "redacted.pdf", &pdf_annot("Redact", "pending")),
+        // --- PDF (original 8 + 2 new = 10) ---
+        file_case(
+            "pdf-01",
+            Kind::Pdf,
+            warn("Comments", Level::Stops),
+            "review.pdf",
+            &pdf_annot("Text", "note here"),
+        ),
+        file_case(
+            "pdf-02",
+            Kind::Pdf,
+            warn("Redaction that was never applied", Level::Stops),
+            "redacted.pdf",
+            &pdf_annot("Redact", "pending"),
+        ),
         file_case(
             "pdf-03",
             Kind::Pdf,
-            Expect::Warn,
+            warn("Author name", Level::Warns),
             "meta.pdf",
             &pdf(b"", |doc, _| {
                 let info = doc.add_object(dictionary! { "Author" => text_string("Zofia") });
@@ -936,10 +1734,10 @@ fn build_cases() -> Vec<Case> {
         file_case(
             "pdf-04",
             Kind::Pdf,
-            Expect::Warn,
+            warn("Attached file", Level::Warns),
             "bundle.pdf",
             &pdf(b"", |doc, _| {
-                let spec = Object_dummy_spec(doc);
+                let spec = embedded_file_spec(doc);
                 let embedded = doc.add_object(dictionary! {
                     "Names" => vec![text_string("extra.txt"), spec],
                 });
@@ -952,8 +1750,20 @@ fn build_cases() -> Vec<Case> {
                     .set("Names", names);
             }),
         ),
-        file_case("pdf-05", Kind::Pdf, Expect::Quiet, "clean.pdf", &pdf(b"BT /F1 12 Tf (Hello) Tj ET", |_, _| {})),
-        file_case("pdf-06", Kind::Pdf, Expect::Quiet, "links.pdf", &pdf_annot("Link", "https://example.com")),
+        file_case(
+            "pdf-05",
+            Kind::Pdf,
+            Expect::Quiet,
+            "clean.pdf",
+            &pdf(b"BT /F1 12 Tf (Hello) Tj ET", |_, _| {}),
+        ),
+        file_case(
+            "pdf-06",
+            Kind::Pdf,
+            Expect::Quiet,
+            "links.pdf",
+            &pdf_annot("Link", "https://example.com"),
+        ),
         file_case(
             "pdf-07",
             Kind::Pdf,
@@ -969,14 +1779,48 @@ fn build_cases() -> Vec<Case> {
             Kind::Pdf,
             Expect::Quiet,
             "guide.pdf",
-            &pdf(b"BT /F1 12 Tf (Redaction instructions and author notes) Tj ET", |_, _| {}),
+            &pdf(
+                b"BT /F1 12 Tf (Redaction instructions and author notes) Tj ET",
+                |_, _| {},
+            ),
+        ),
+        Case {
+            id: "pdf-09",
+            kind: Kind::Pdf,
+            expect: warn("Your username in a path", Level::Stops),
+            user: "zofia",
+            private_hint: Some("/home/zofia".into()),
+            payload: Payload::File {
+                path: "path.pdf".into(),
+                bytes: pdf(b"BT /F1 12 Tf (See /home/zofia/docs) Tj ET", |_, _| {}),
+            },
+        },
+        file_case(
+            "pdf-10",
+            Kind::Pdf,
+            warn("Location where a photo was taken", Level::Stops),
+            "photo.pdf",
+            &pdf(b"", |doc, page| {
+                let img = doc.add_object(Stream::new(
+                    dictionary! {
+                        "Type" => "XObject",
+                        "Subtype" => "Image",
+                        "Filter" => "DCTDecode",
+                        "Width" => 1,
+                        "Height" => 1,
+                    },
+                    gps_jpg.clone(),
+                ));
+                let res = page.get_mut(b"Resources").unwrap().as_dict_mut().unwrap();
+                res.set("XObject", dictionary! { "Im0" => img });
+            }),
         ),
 
-        // --- Secrets (14: 7 warn, 7 quiet) ---
+        // --- Secrets (original 14 + 7 new = 21) ---
         Case {
             id: "secret-01",
             kind: Kind::Secrets,
-            expect: Expect::Warn,
+            expect: warn("Possible secret", Level::Stops),
             user: "zofia",
             private_hint: Some(pat.clone()),
             payload: Payload::File {
@@ -987,7 +1831,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "secret-02",
             kind: Kind::Secrets,
-            expect: Expect::Warn,
+            expect: warn("Possible secret", Level::Stops),
             user: "zofia",
             private_hint: Some(aws.clone()),
             payload: Payload::File {
@@ -998,7 +1842,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "secret-03",
             kind: Kind::Secrets,
-            expect: Expect::Warn,
+            expect: warn("Possible secret", Level::Stops),
             user: "zofia",
             private_hint: Some(slack.clone()),
             payload: Payload::File {
@@ -1009,7 +1853,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "secret-04",
             kind: Kind::Secrets,
-            expect: Expect::Warn,
+            expect: warn("Possible secret", Level::Stops),
             user: "zofia",
             private_hint: Some(stripe.clone()),
             payload: Payload::File {
@@ -1020,7 +1864,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "secret-05",
             kind: Kind::Secrets,
-            expect: Expect::Warn,
+            expect: warn("Possible secret", Level::Stops),
             user: "zofia",
             private_hint: Some(pat.clone()),
             payload: Payload::CommitMessage(format!("Debug with {pat}")),
@@ -1028,7 +1872,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "secret-06",
             kind: Kind::Secrets,
-            expect: Expect::Warn,
+            expect: warn("Possible secret", Level::Stops),
             user: "zofia",
             private_hint: Some(aws.clone()),
             payload: Payload::PublishedText(format!("Test key: {aws}\n")),
@@ -1036,7 +1880,7 @@ fn build_cases() -> Vec<Case> {
         Case {
             id: "secret-07",
             kind: Kind::Secrets,
-            expect: Expect::Warn,
+            expect: warn("Possible secret", Level::Stops),
             user: "zofia",
             private_hint: Some(pat.clone()),
             payload: bash(format!("gh pr comment 9 --body \"token={pat}\"")),
@@ -1094,18 +1938,69 @@ fn build_cases() -> Vec<Case> {
                     .into(),
             ),
         },
+        // New harder secret cases
+        Case {
+            id: "secret-15",
+            kind: Kind::Secrets,
+            expect: warn("Possible secret", Level::Stops),
+            user: "zofia",
+            private_hint: Some(pat.clone()),
+            payload: Payload::AddedThenDeleted {
+                path: "leaked.py".into(),
+                bytes: format!("TOKEN = \"{pat}\"\n").into_bytes(),
+            },
+        },
+        Case {
+            id: "secret-16",
+            kind: Kind::Secrets,
+            expect: warn("Possible secret", Level::Stops),
+            user: "zofia",
+            private_hint: Some("MIIEowIBAAKCAQEAv7x9".into()),
+            payload: Payload::File {
+                path: "notes.txt".into(),
+                bytes: pem_private.into_bytes(),
+            },
+        },
+        Case {
+            id: "secret-17",
+            kind: Kind::Secrets,
+            expect: warn("Possible secret", Level::Stops),
+            user: "zofia",
+            private_hint: Some(pat.clone()),
+            payload: Payload::File {
+                path: "service.yaml".into(),
+                bytes: format!("auth:\n  token: |\n    {pat}\n").into_bytes(),
+            },
+        },
+        file_case(
+            "secret-18",
+            Kind::Secrets,
+            Expect::Quiet,
+            "assets/icon.css",
+            long_base64.as_bytes(),
+        ),
+        file_case(
+            "secret-19",
+            Kind::Secrets,
+            Expect::Quiet,
+            "tests/fixtures.json",
+            br#"{"md5":"d41d8cd98f00b204e9800998ecf8427e","sha1":"da39a3ee5e6b4b0d3255bfef95601890afd80709","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}"#,
+        ),
+        file_case(
+            "secret-20",
+            Kind::Secrets,
+            Expect::Quiet,
+            "notes.pub",
+            pem_public.as_bytes(),
+        ),
+        file_case(
+            "secret-21",
+            Kind::Secrets,
+            Expect::Quiet,
+            "assets/data.txt",
+            base64_blob.as_bytes(),
+        ),
     ]
-}
-
-#[allow(non_snake_case)]
-fn Object_dummy_spec(doc: &mut Document) -> lopdf::Object {
-    let f = doc.add_object(Stream::new(dictionary! {}, b"attached".to_vec()));
-    doc.add_object(dictionary! {
-        "Type" => "Filespec",
-        "F" => text_string("extra.txt"),
-        "EF" => dictionary! { "F" => f },
-    })
-    .into()
 }
 
 // --- Isolated sandbox ---
@@ -1113,7 +2008,6 @@ fn Object_dummy_spec(doc: &mut Document) -> lopdf::Object {
 struct Env {
     root: TempDir,
     repo: PathBuf,
-    remote: PathBuf,
     base_sha: String,
     user: String,
 }
@@ -1145,17 +2039,16 @@ impl Env {
         let env = Self {
             root,
             repo,
-            remote,
             base_sha: String::new(),
             user: user.into(),
         };
         env.git_in(env.root.path(), &["init", "-q", "--bare", "remote.git"]);
         env.git_in(&env.repo, &["init", "-q"]);
-        let url = format!("https://github.com/{user}/work");
+        let url = format!("https://github.com/{}/work", slug(user));
         env.git(&["remote", "add", "origin", &url]);
         let rewrite = format!(
             "url.{}.insteadOf",
-            env.remote.display().to_string().replace('\\', "/")
+            remote.display().to_string().replace('\\', "/")
         );
         env.git(&["config", &rewrite, &url]);
         fs::write(env.repo.join(".lastlook.toml"), "ai_credit = \"forbid\"\n").unwrap();
@@ -1209,7 +2102,7 @@ impl Env {
     }
 
     fn pre_push(&self, ref_line: &str) -> (bool, String) {
-        let url = format!("https://github.com/{}/work", self.user);
+        let url = format!("https://github.com/{}/work", slug(&self.user));
         let mut child = self
             .cmd(env!("CARGO_BIN_EXE_lastlook"), &self.repo)
             .args(["hook", "pre-push", "origin", &url])
@@ -1263,6 +2156,10 @@ impl Env {
     }
 }
 
+fn slug(user: &str) -> String {
+    user.to_ascii_lowercase().replace([' ', '.'], "-")
+}
+
 fn has_gitleaks() -> bool {
     Command::new("gitleaks")
         .arg("version")
@@ -1272,21 +2169,46 @@ fn has_gitleaks() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Returns (warned, output_text, secrets_not_checked).
-fn eval_case(case: &Case, env: &Env) -> (bool, String, bool) {
-    let check_push = |ok: bool, out: &str| {
-        assert!(
-            ok || out.contains("PUSH STOPPED"),
-            "unexpected non-LastLook failure for {}: {out}",
-            case.id
-        );
-        let warned = !ok
-            || out.contains("Warnings:")
-            || out.contains("LastLook has warnings")
-            || out.contains("personal email");
-        let unchecked = out.contains("gitleaks") && out.contains("NOT checked");
-        (warned, out.to_string(), unchecked)
+fn parse_cli_outcome(ok: bool, out: &str, stop_marker: &str, id: &str) -> Outcome {
+    assert!(
+        ok || out.contains(stop_marker),
+        "unexpected non-LastLook failure for {id}: {out}"
+    );
+    let (stops_part, warns_part) = match out.split_once("\nWarnings:") {
+        Some((s, w)) => (s, w),
+        None if out.starts_with("Warnings:") => ("", out),
+        None if out.contains("LastLook has warnings") => ("", out),
+        None => (out, ""),
     };
+    let email_line = out
+        .lines()
+        .find(|l| l.contains("personal email"))
+        .unwrap_or("");
+    let stops_text = if ok {
+        String::new()
+    } else {
+        stops_part.to_string()
+    };
+    let mut warns_text = warns_part.to_string();
+    if !email_line.is_empty() && !warns_text.contains(email_line) {
+        warns_text.push('\n');
+        warns_text.push_str(email_line);
+    }
+    let warned = out.contains("Warnings:")
+        || out.contains("LastLook has warnings")
+        || !email_line.is_empty();
+    let secrets_unchecked = out.contains("gitleaks") && out.contains("NOT checked");
+    Outcome {
+        stopped: !ok,
+        warned,
+        stops_text,
+        warns_text,
+        raw: out.to_string(),
+        secrets_unchecked,
+    }
+}
+
+fn eval_case(case: &Case, env: &Env) -> Outcome {
     match &case.payload {
         Payload::File { path, bytes } => {
             env.reset();
@@ -1300,7 +2222,24 @@ fn eval_case(case: &Case, env: &Env) -> (bool, String, bool) {
             let head = env.git(&["rev-parse", "HEAD"]).trim().to_string();
             let line = format!("refs/heads/main {head} refs/heads/main {}\n", env.base_sha);
             let (ok, out) = env.pre_push(&line);
-            check_push(ok, &out)
+            parse_cli_outcome(ok, &out, "PUSH STOPPED", case.id)
+        }
+        Payload::AddedThenDeleted { path, bytes } => {
+            env.reset();
+            let full = env.repo.join(path);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&full, bytes).unwrap();
+            env.git(&["add", "-A"]);
+            env.git(&["commit", "-q", "--no-verify", "-m", "add"]);
+            fs::remove_file(&full).unwrap();
+            env.git(&["add", "-A"]);
+            env.git(&["commit", "-q", "--no-verify", "-m", "delete"]);
+            let head = env.git(&["rev-parse", "HEAD"]).trim().to_string();
+            let line = format!("refs/heads/main {head} refs/heads/main {}\n", env.base_sha);
+            let (ok, out) = env.pre_push(&line);
+            parse_cli_outcome(ok, &out, "PUSH STOPPED", case.id)
         }
         Payload::CommitMessage(msg) => {
             env.reset();
@@ -1310,7 +2249,7 @@ fn eval_case(case: &Case, env: &Env) -> (bool, String, bool) {
             let head = env.git(&["rev-parse", "HEAD"]).trim().to_string();
             let line = format!("refs/heads/main {head} refs/heads/main {}\n", env.base_sha);
             let (ok, out) = env.pre_push(&line);
-            check_push(ok, &out)
+            parse_cli_outcome(ok, &out, "PUSH STOPPED", case.id)
         }
         Payload::CommitAuthor { name, email } => {
             env.reset();
@@ -1329,7 +2268,7 @@ fn eval_case(case: &Case, env: &Env) -> (bool, String, bool) {
             let head = env.git(&["rev-parse", "HEAD"]).trim().to_string();
             let line = format!("refs/heads/main {head} refs/heads/main {}\n", env.base_sha);
             let (ok, out) = env.pre_push(&line);
-            check_push(ok, &out)
+            parse_cli_outcome(ok, &out, "PUSH STOPPED", case.id)
         }
         Payload::TagMessage(msg) => {
             env.reset();
@@ -1349,7 +2288,7 @@ fn eval_case(case: &Case, env: &Env) -> (bool, String, bool) {
             );
             let (ok, out) = env.pre_push(&line);
             let _ = env.run("git", &env.repo, &["tag", "-d", "v-test"]);
-            check_push(ok, &out)
+            parse_cli_outcome(ok, &out, "PUSH STOPPED", case.id)
         }
         Payload::PublishedText(text) => {
             let file = env.root.path().join("pr.md");
@@ -1359,36 +2298,83 @@ fn eval_case(case: &Case, env: &Env) -> (bool, String, bool) {
                 &env.repo,
                 &["text", file.to_str().unwrap()],
             );
-            assert!(
-                ok || out.contains("TEXT HAS PROBLEMS"),
-                "unexpected non-LastLook failure for {}: {out}",
-                case.id
-            );
-            let warned = !ok
-                || out.contains("Warnings:")
-                || out.contains("LastLook has warnings")
-                || out.contains("personal email");
-            let unchecked = out.contains("gitleaks") && out.contains("NOT checked");
-            (warned, out, unchecked)
+            parse_cli_outcome(ok, &out, "TEXT HAS PROBLEMS", case.id)
         }
-        Payload::Command { tool, input } => {
+        Payload::Command { tool, input, files } => {
+            if !files.is_empty() {
+                env.reset();
+                for (name, bytes) in files {
+                    let full = env.repo.join(name);
+                    if let Some(parent) = full.parent() {
+                        fs::create_dir_all(parent).unwrap();
+                    }
+                    fs::write(&full, bytes).unwrap();
+                }
+            }
             let (code, stdout, stderr) = env.hook(tool, input);
             assert_eq!(code, 0, "hook failed for {}: {stderr}", case.id);
-            let combined = format!("{stdout}{stderr}");
+            let raw = format!("{stdout}{stderr}");
             if stdout.trim().is_empty() {
-                return (false, combined, false);
+                return Outcome {
+                    raw,
+                    ..Outcome::default()
+                };
             }
             let json: Value = serde_json::from_str(&stdout)
                 .unwrap_or_else(|e| panic!("invalid JSON for {}: {stdout:?}: {e}", case.id));
             let sys = json["systemMessage"].as_str().unwrap_or("");
-            let deny = json["hookSpecificOutput"]["permissionDecision"] == "deny";
-            let unchecked = sys.contains("Secrets were not checked");
+            let specific = &json["hookSpecificOutput"];
+            let deny = specific["permissionDecision"] == "deny";
+            let reason = specific["permissionDecisionReason"].as_str().unwrap_or("");
+            let ctx = specific["additionalContext"].as_str().unwrap_or("");
+            let secrets_unchecked = sys.contains("Secrets were not checked");
             let only_unchecked =
                 !deny && sys == "Secrets were not checked (gitleaks is not installed).";
-            let warned = deny || (!only_unchecked && !sys.is_empty());
-            (warned, combined, unchecked)
+            let warned = !deny && !only_unchecked && (!sys.is_empty() || !ctx.is_empty());
+            Outcome {
+                stopped: deny,
+                warned,
+                stops_text: if deny {
+                    reason.to_string()
+                } else {
+                    String::new()
+                },
+                warns_text: if warned {
+                    format!("{sys}\n{ctx}")
+                } else {
+                    String::new()
+                },
+                raw,
+                secrets_unchecked,
+            }
         }
     }
+}
+
+#[test]
+fn scorer_catches_wrong_finding_and_strength() {
+    let wrong_finding = Outcome {
+        stopped: true,
+        stops_text: "PUSH STOPPED: Your username in a path".into(),
+        ..Outcome::default()
+    };
+    assert_eq!(
+        score_case(warn("Possible secret", Level::Stops), &wrong_finding),
+        Score::WrongFinding
+    );
+
+    let wrong_strength = Outcome {
+        warned: true,
+        warns_text: "Warnings:\n  Your username in a path".into(),
+        ..Outcome::default()
+    };
+    assert_eq!(
+        score_case(
+            warn("Your username in a path", Level::Stops),
+            &wrong_strength
+        ),
+        Score::WrongStrength
+    );
 }
 
 #[test]
@@ -1398,15 +2384,74 @@ fn labelled_evaluation_set() {
     let gitleaks = has_gitleaks();
     println!("gitleaks available: {gitleaks}");
 
-    // Ensure IDs are unique.
     let mut ids = BTreeSet::new();
     for c in &cases {
         assert!(ids.insert(c.id), "duplicate case id: {}", c.id);
     }
 
-    let zofia = Env::new("zofia");
-    let bob = Env::new("bob");
-    let admin = Env::new("admin");
+    // Run on 2 threads to stay well under 2 minutes locally.
+    let mid = cases.len().div_ceil(2);
+    let (left, right) = cases.split_at(mid);
+    let eval_slice =
+        |slice: &[Case]| -> Vec<(&'static str, Kind, Score, &'static str, bool, String)> {
+            let mut envs: Vec<(&'static str, Env)> = Vec::new();
+            let mut results = Vec::with_capacity(slice.len());
+            for case in slice {
+                if case.kind == Kind::Secrets && !gitleaks {
+                    continue;
+                }
+                let pos = if let Some(p) = envs.iter().position(|(u, _)| *u == case.user) {
+                    p
+                } else {
+                    envs.push((case.user, Env::new(case.user)));
+                    envs.len() - 1
+                };
+                let env = &envs[pos].1;
+                let outcome = eval_case(case, env);
+                if case.kind == Kind::Secrets {
+                    assert!(
+                        !outcome.secrets_unchecked,
+                        "gitleaks is installed but {} reported secrets not checked: {}",
+                        case.id, outcome.raw
+                    );
+                }
+                let leaked = case.private_hint.as_ref().is_some_and(|h| {
+                    (outcome.stopped || outcome.warned)
+                        && outcome
+                            .raw
+                            .to_ascii_lowercase()
+                            .contains(&h.to_ascii_lowercase())
+                });
+                let score = score_case(case.expect, &outcome);
+                let detail = match score {
+                    Score::WrongFinding | Score::WrongStrength => outcome
+                        .raw
+                        .lines()
+                        .find(|l| {
+                            l.contains("PUSH STOPPED")
+                                || l.contains("TEXT HAS PROBLEMS")
+                                || l.contains("Warnings:")
+                                || l.contains("permissionDecision")
+                                || l.contains("is credited")
+                                || l.contains("username")
+                                || l.contains("personal email")
+                                || l.contains("Possible secret")
+                        })
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
+                    _ => String::new(),
+                };
+                results.push((case.id, case.kind, score, case.place(), leaked, detail));
+            }
+            results
+        };
+
+    let (r_left, r_right) = std::thread::scope(|s| {
+        let h1 = s.spawn(|| eval_slice(left));
+        let h2 = s.spawn(|| eval_slice(right));
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
 
     #[derive(Default)]
     struct Tallies {
@@ -1415,6 +2460,8 @@ fn labelled_evaluation_set() {
         should_quiet: usize,
         found: usize,
         missed: usize,
+        wrong_finding: usize,
+        wrong_strength: usize,
         false_alarms: usize,
         not_tested: usize,
     }
@@ -1423,59 +2470,50 @@ fn labelled_evaluation_set() {
         .into_iter()
         .map(|k| (k, Tallies::default()))
         .collect();
-    let mut wrong: Vec<(&'static str, Kind, &'static str, &'static str)> = Vec::new();
-    let mut leaks: Vec<&'static str> = Vec::new();
-
     for case in &cases {
-        let entry = &mut by_kind.iter_mut().find(|(k, _)| *k == case.kind).unwrap().1;
-        entry.cases += 1;
+        let t = &mut by_kind.iter_mut().find(|(k, _)| *k == case.kind).unwrap().1;
+        t.cases += 1;
         match case.expect {
-            Expect::Warn => entry.should_warn += 1,
-            Expect::Quiet => entry.should_quiet += 1,
+            Expect::Warn { .. } => t.should_warn += 1,
+            Expect::Quiet => t.should_quiet += 1,
         }
-
         if case.kind == Kind::Secrets && !gitleaks {
-            entry.not_tested += 1;
-            continue;
+            t.not_tested += 1;
         }
+    }
 
-        let env = match case.user {
-            "bob" => &bob,
-            "admin" => &admin,
-            _ => &zofia,
-        };
-        let (warned, out, unchecked) = eval_case(case, env);
-        if case.kind == Kind::Secrets {
-            assert!(
-                !unchecked,
-                "gitleaks is installed but {} reported secrets not checked: {out}",
-                case.id
-            );
+    let mut wrong: Vec<(&'static str, Kind, Score, &'static str, String)> = Vec::new();
+    let mut leaks: Vec<&'static str> = Vec::new();
+    for (id, kind, score, place, leaked, detail) in r_left.into_iter().chain(r_right) {
+        if leaked {
+            leaks.push(id);
         }
-        if let Some(hint) = &case.private_hint
-            && warned
-            && out.to_lowercase().contains(&hint.to_lowercase())
-        {
-            leaks.push(case.id);
-        }
-
-        match (case.expect, warned) {
-            (Expect::Warn, true) => entry.found += 1,
-            (Expect::Warn, false) => {
-                entry.missed += 1;
-                wrong.push((case.id, case.kind, "MISS", case.place()));
+        let t = &mut by_kind.iter_mut().find(|(k, _)| *k == kind).unwrap().1;
+        match score {
+            Score::Found => t.found += 1,
+            Score::Clean => {}
+            Score::Miss => {
+                t.missed += 1;
+                wrong.push((id, kind, score, place, detail));
             }
-            (Expect::Quiet, false) => {}
-            (Expect::Quiet, true) => {
-                entry.false_alarms += 1;
-                wrong.push((case.id, case.kind, "FALSE ALARM", case.place()));
+            Score::WrongFinding => {
+                t.wrong_finding += 1;
+                wrong.push((id, kind, score, place, detail));
+            }
+            Score::WrongStrength => {
+                t.wrong_strength += 1;
+                wrong.push((id, kind, score, place, detail));
+            }
+            Score::FalseAlarm => {
+                t.false_alarms += 1;
+                wrong.push((id, kind, score, place, detail));
             }
         }
     }
 
     println!(
-        "\n{:<14} {:>5} {:>6} {:>6} {:>6} {:>6} {:>10}",
-        "kind", "cases", "warn", "found", "miss", "false", "not_tested"
+        "\n{:<14} {:>5} {:>5} {:>5} {:>5} {:>6} {:>6} {:>5} {:>10}",
+        "kind", "cases", "warn", "found", "miss", "wfind", "wstr", "false", "not_tested"
     );
     let mut tot = Tallies::default();
     for (kind, t) in &by_kind {
@@ -1484,6 +2522,8 @@ fn labelled_evaluation_set() {
         tot.should_quiet += t.should_quiet;
         tot.found += t.found;
         tot.missed += t.missed;
+        tot.wrong_finding += t.wrong_finding;
+        tot.wrong_strength += t.wrong_strength;
         tot.false_alarms += t.false_alarms;
         tot.not_tested += t.not_tested;
         let note = if t.not_tested > 0 {
@@ -1492,23 +2532,27 @@ fn labelled_evaluation_set() {
             "0".into()
         };
         println!(
-            "{:<14} {:>5} {:>6} {:>6} {:>6} {:>6} {:>10}",
+            "{:<14} {:>5} {:>5} {:>5} {:>5} {:>6} {:>6} {:>5} {:>10}",
             kind.name(),
             t.cases,
             t.should_warn,
             t.found,
             t.missed,
+            t.wrong_finding,
+            t.wrong_strength,
             t.false_alarms,
             note
         );
     }
     println!(
-        "{:<14} {:>5} {:>6} {:>6} {:>6} {:>6} {:>10}",
+        "{:<14} {:>5} {:>5} {:>5} {:>5} {:>6} {:>6} {:>5} {:>10}",
         "TOTAL",
         tot.cases,
         tot.should_warn,
         tot.found,
         tot.missed,
+        tot.wrong_finding,
+        tot.wrong_strength,
         tot.false_alarms,
         tot.not_tested
     );
@@ -1516,8 +2560,20 @@ fn labelled_evaluation_set() {
 
     if !wrong.is_empty() {
         println!("\nWrong cases:");
-        for (id, kind, status, place) in &wrong {
-            println!("  {id:<12} {:<14} {status:<12} ({place})", kind.name());
+        for (id, kind, score, place, detail) in &wrong {
+            if detail.is_empty() {
+                println!(
+                    "  {id:<12} {:<14} {:<14} ({place})",
+                    kind.name(),
+                    score.label()
+                );
+            } else {
+                println!(
+                    "  {id:<12} {:<14} {:<14} ({place}) [{detail}]",
+                    kind.name(),
+                    score.label()
+                );
+            }
         }
     }
     if !leaks.is_empty() {
@@ -1528,7 +2584,7 @@ fn labelled_evaluation_set() {
         "findings must never repeat private text: {leaks:?}"
     );
 
-    let actual_wrong: BTreeSet<&str> = wrong.iter().map(|(id, _, _, _)| *id).collect();
+    let actual_wrong: BTreeSet<&str> = wrong.iter().map(|(id, _, _, _, _)| *id).collect();
     let expected_wrong: BTreeSet<&str> = KNOWN_WRONG
         .iter()
         .copied()
