@@ -22,8 +22,9 @@ pub struct Leak {
     pub commit: String,
 }
 
-/// How long to wait where someone is waiting too: for a commit, or for one tool call.
-pub const SHORT: Duration = Duration::from_secs(3);
+/// How long to wait where someone is waiting too: for a commit, or for one tool call. It normally
+/// takes under a second, but a busy computer can need several, and giving up means no check at all.
+pub const SHORT: Duration = Duration::from_secs(15);
 /// How long the messages of a whole push may take. One push can hold a very long history.
 pub const LONG: Duration = Duration::from_secs(60);
 

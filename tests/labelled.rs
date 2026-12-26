@@ -18,11 +18,7 @@ use tempfile::TempDir;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 /// Case IDs currently known to be wrong (miss, wrong finding, wrong strength, or false alarm).
-const KNOWN_WRONG: &[&str] = &[
-    // `Co-authored-by: Gemini <noreply@google.com>` is not matched: bare "Gemini" needs more
-    // evidence (to avoid human names) and `noreply@google.com` is not in the credit email list.
-    "credit-18",
-];
+const KNOWN_WRONG: &[&str] = &[];
 
 const PERSONAL_EMAIL: &str = "zofia.kowalska@home-mail.test";
 const NOREPLY_EMAIL: &str = "1+zofia@users.noreply.github.com";
@@ -767,6 +763,86 @@ fn build_cases() -> Vec<Case> {
                 "commit e1359f8\nAuthor: Alex Example <alex@example.com>\nDate: Fri Dec 25 2026\n\n    Fix parser\n"
                     .into(),
             ),
+        },
+        Case {
+            id: "credit-24",
+            kind: Kind::AiCredit,
+            expect: warn("is credited", Level::Stops),
+            user: "zofia",
+            private_hint: None,
+            payload: Payload::CommitMessage("Speed up search\n\nAmp-Thread-ID: https://ampcode.com/threads/T-0000\nCo-authored-by: Amp <amp@ampcode.com>".into()),
+        },
+        Case {
+            id: "credit-25",
+            kind: Kind::AiCredit,
+            expect: warn("is credited", Level::Stops),
+            user: "zofia",
+            private_hint: None,
+            payload: Payload::PublishedText("Adds a search box.\n\nGenerated with [opencode](https://opencode.ai)\n".into()),
+        },
+        Case {
+            id: "credit-26",
+            kind: Kind::AiCredit,
+            expect: warn("is credited", Level::Stops),
+            user: "zofia",
+            private_hint: None,
+            payload: Payload::CommitMessage("Add tests\n\nCo-authored-by: Junie <junie@jetbrains.com>".into()),
+        },
+        Case {
+            id: "credit-27",
+            kind: Kind::AiCredit,
+            expect: warn("is credited", Level::Stops),
+            user: "zofia",
+            private_hint: None,
+            payload: Payload::CommitMessage("Fix parser\n\nSigned-off-by: Claude <noreply@anthropic.com>".into()),
+        },
+        Case {
+            id: "credit-28",
+            kind: Kind::AiCredit,
+            expect: warn("is credited", Level::Stops),
+            user: "zofia",
+            private_hint: None,
+            payload: Payload::PublishedText("Adds a search box.\n\nThis PR was generated with Claude Code\n".into()),
+        },
+        Case {
+            id: "credit-29",
+            kind: Kind::AiCredit,
+            expect: warn("is credited", Level::Stops),
+            user: "zofia",
+            private_hint: None,
+            payload: Payload::CommitMessage("Fix parser\n\nGenerated with Claude Opus 5.6".into()),
+        },
+        Case {
+            id: "credit-30",
+            kind: Kind::AiCredit,
+            expect: Expect::Quiet,
+            user: "zofia",
+            private_hint: None,
+            payload: Payload::CommitMessage("Fix parser\n\nSigned-off-by: Claude Monet <claude@example.com>".into()),
+        },
+        Case {
+            id: "credit-31",
+            kind: Kind::AiCredit,
+            expect: Expect::Quiet,
+            user: "zofia",
+            private_hint: None,
+            payload: Payload::CommitMessage("Fix import\n\nCo-authored-by: Someone Else <noreply@google.com>".into()),
+        },
+        Case {
+            id: "credit-32",
+            kind: Kind::AiCredit,
+            expect: Expect::Quiet,
+            user: "zofia",
+            private_hint: None,
+            payload: Payload::PublishedText("The sound was made with Amp modelling tools.\nMade with Amp modelling tools\n".into()),
+        },
+        Case {
+            id: "credit-33",
+            kind: Kind::AiCredit,
+            expect: Expect::Quiet,
+            user: "zofia",
+            private_hint: None,
+            payload: Payload::PublishedText("This chapter was written by Claude Monet\n".into()),
         },
 
         // --- Paths (original 14 + 21 new = 35) ---
