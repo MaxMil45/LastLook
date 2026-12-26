@@ -45,6 +45,13 @@ static SIGNED: LazyLock<Regex> =
 
 static PERSON: LazyLock<Regex> = LazyLock::new(|| re(r"^(.*?)\s*<([^<>]*)>$"));
 
+// "Assisted-by: Claude:claude-opus-5 sparse", the tool and model form the Linux kernel asks for.
+static AGENT: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)^(?:claude|codex|copilot|cursor|gemini|aider|amp|opencode|junie):[a-z0-9]\S*(?:\s.*)?$",
+    )
+});
+
 // A whole line such as "Generated with [Claude Code](https://...)", not a sentence that starts so.
 static FOOTER: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?ix)^\W*
@@ -102,7 +109,10 @@ pub fn in_line(line: &str) -> Option<&'static str> {
         return match PERSON.captures(value) {
             Some(person) => identity(&person[1], &person[2]),
             None => {
-                (NAME.is_match(value) || value.eq_ignore_ascii_case("claude")).then(|| label(value))
+                let tool = NAME.is_match(value)
+                    || AGENT.is_match(value)
+                    || value.eq_ignore_ascii_case("claude");
+                tool.then(|| label(value))
             }
         };
     }
@@ -141,6 +151,8 @@ mod tests {
             "Signed-off-by: Claude <noreply@anthropic.com>",
             "Reviewed-by: Claude <noreply@anthropic.com>",
             "Generated with Claude Opus 5.6",
+            "Assisted-by: Claude:claude-opus-5-6",
+            "Assisted-by: Gemini:gemini-4-pro coccinelle sparse",
             "Written by Claude Opus",
             "This PR was generated with Claude Code",
             "This pull request was partially written using ChatGPT.",
@@ -167,6 +179,8 @@ mod tests {
             "Co-authored-by: Junie Park <junie@example.com>",
             "Written by Claude Monet",
             "Generated with amp",
+            "Assisted-by: Claude: my neighbour",
+            "Assisted-by: Claude Monet",
             "Made with Amp modelling tools",
             "This PR was written by Claude Monet and me",
             "This PR was generated with Claude Code fixtures",

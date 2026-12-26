@@ -10,7 +10,7 @@ Notable changes to LastLook.
 - **More accurate new-project hook checks:** `lastlook doctor` and `lastlook setup` now report when new-project hooks are overridden by another `core.hooksPath` or point to a moved `lastlook` executable.
 - **Personal email checks in `lastlook text`:** `lastlook text` now warns on listed personal email addresses in addition to AI credits, paths, and secrets.
 - **Labelled test set:** Added a 173-case labelled test set (`tests/labelled.rs`) measuring detection coverage and false alarms across commits, files, photos, Office files, PDFs, text, and Claude Code hooks.
-- **More AI credit lines:** Credits from Amp, opencode, Junie and Gemini's `noreply@google.com` address, footers that name a Claude model, "This PR was generated with ..." and sign-offs or reviews made with an AI tool's own address are now found. People who share a name with a tool still pass.
+- **More AI credit lines:** Credits from Amp, opencode, Junie and Gemini's `noreply@google.com` address, footers that name a Claude model, `Assisted-by: Claude:model`, "This PR was generated with ..." and sign-offs or reviews made with an AI tool's own address are now found. People who share a name with a tool still pass.
 - **Secrets are still checked on a busy computer:** The check for a commit message or one Claude Code call now waits up to 15 seconds for gitleaks instead of 3. It normally takes under a second. Before, a busy computer could skip the check and say so only in a notice.
 
 ## 0.4.0
