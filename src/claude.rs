@@ -27,6 +27,8 @@ const ARGS: &[&str] = &["hook", "agent"];
 #[derive(Debug, PartialEq, Eq)]
 pub enum Status {
     Active,
+    Disabled(PathBuf),
+    Unverified,
     Outdated { matcher: bool, args: bool },
     Broken,
     Off,
@@ -46,26 +48,92 @@ pub fn settings_path() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".claude").join("settings.json"))
 }
 
-pub fn status() -> Status {
-    let Ok(path) = settings_path() else {
-        return Status::Off;
+// https://code.claude.com/docs/en/settings#settings-precedence
+// Compare explicit booleans in increasing precedence. Missing keys inherit.
+fn read_settings(path: &Path, disabled: &mut Option<PathBuf>) -> Result<Option<Value>> {
+    let raw = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => anyhow::bail!("could not read {}", path.display()),
     };
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Status::Off;
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
-        return Status::Off;
-    };
-    status_in(&value)
+    let value = serde_json::from_slice::<Value>(&raw)
+        .ok()
+        .filter(Value::is_object)
+        .with_context(|| format!("invalid settings in {}", path.display()))?;
+    match value.get("disableAllHooks") {
+        Some(Value::Bool(true)) => *disabled = Some(path.to_owned()),
+        Some(Value::Bool(false)) => *disabled = None,
+        Some(_) => anyhow::bail!("invalid disableAllHooks in {}", path.display()),
+        None => {}
+    }
+    Ok(Some(value))
 }
 
-/// Claude Code can be told to run no hooks at all, and then ours does not run either.
-pub fn hooks_are_off() -> bool {
-    settings_path()
-        .ok()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .is_some_and(|value| value.get("disableAllHooks") == Some(&Value::Bool(true)))
+// The shared file follows the session directory. Only the local file can
+// follow the main checkout, and Claude still reads older local files first.
+#[cfg(unix)]
+fn main_local(cwd: &Path) -> Result<Option<PathBuf>> {
+    use std::os::unix::fs::MetadataExt;
+    let list = crate::git::Repo::at(cwd)
+        .run(&["worktree", "list", "--porcelain", "-z"], "")
+        .map_err(|_| anyhow::anyhow!("could not locate the main checkout"))?;
+    let main = list
+        .split('\0')
+        .next()
+        .and_then(|s| s.strip_prefix("worktree "))
+        .context("could not locate the main checkout")?;
+    let root = Path::new(main);
+    if root == cwd || env::home_dir().as_deref() == Some(root) {
+        return Ok(None);
+    }
+    for path in [root.to_owned(), root.join(".git"), root.join(".claude")] {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.uid() != rustix::process::getuid().as_raw() => return Ok(None),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => anyhow::bail!("could not check ownership of {}", path.display()),
+        }
+    }
+    Ok(Some(root.join(".claude/settings.local.json")))
+}
+
+pub fn status() -> Result<Status> {
+    let mut disabled = None;
+    let path = settings_path()?;
+    let user = read_settings(&path, &mut disabled)?;
+    let installed = user.as_ref().map(status_in).unwrap_or(Status::Off);
+    let cwd = env::current_dir().context("could not locate the current folder")?;
+    let mut project = false;
+    for folder in cwd.ancestors() {
+        if folder
+            .join(".git")
+            .try_exists()
+            .context("could not locate the project")?
+        {
+            project = true;
+            break;
+        }
+    }
+    let files = [
+        cwd.join(".claude/settings.json"),
+        cwd.join(".claude/settings.local.json"),
+    ];
+    #[cfg(unix)]
+    let extra = if project { main_local(&cwd)? } else { None };
+    #[cfg(not(unix))]
+    let extra = None;
+    for file in files.into_iter().chain(extra) {
+        if file != path && read_settings(&file, &mut disabled)?.is_some() {
+            project = true;
+        }
+    }
+    if let Some(file) = disabled {
+        return Ok(Status::Disabled(file));
+    }
+    if project && installed == Status::Active {
+        return Ok(Status::Unverified);
+    }
+    Ok(installed)
 }
 
 fn status_in(value: &Value) -> Status {

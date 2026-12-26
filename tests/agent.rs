@@ -573,9 +573,12 @@ fn claude_settings_preview_merge_preserve_remove_and_doctor() {
     let parsed: Value = serde_json::from_str(&after_add).unwrap();
     assert_eq!(parsed["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
 
-    // Doctor now reports Claude Code hook as ok.
+    // Doctor can see the installation but cannot verify session policy.
     let (_, stdout, _) = s.lastlook(&["doctor"]);
-    assert!(stdout.contains("  ok       Claude Code"), "stdout={stdout}");
+    assert!(
+        stdout.contains("  optional Claude Code hook status is unknown"),
+        "stdout={stdout}"
+    );
 
     // Dry-run remove changes nothing.
     let (ok, stdout, _) = s.lastlook(&["claude", "--remove"]);
@@ -1862,11 +1865,11 @@ fn doctor_reports_outdated_claude_hook_without_changing_settings() {
     fs::create_dir_all(&s.claude_dir).unwrap();
     let settings_path = s.claude_dir.join("settings.json");
 
-    // 1. Current hook installed by this version reports ok.
+    // 1. A current hook does not need an update.
     assert!(s.lastlook(&["claude", "--yes"]).0);
     let (_, doctor_ok, _) = s.lastlook(&["doctor"]);
     assert!(
-        doctor_ok.contains("ok       Claude Code checks gh commands and GitHub MCP tools"),
+        doctor_ok.contains("optional Claude Code hook status is unknown"),
         "{doctor_ok}"
     );
 
@@ -2111,7 +2114,11 @@ fn claude_update_only_refreshes_lastlook() {
     let handler = &parsed["hooks"]["PreToolUse"][0]["hooks"][0];
     assert_eq!(handler["timeout"], 7);
     assert_eq!(handler["args"], serde_json::json!(["hook", "agent"]));
-    assert!(s.lastlook(&["doctor"]).1.contains("ok       Claude Code"));
+    assert!(
+        s.lastlook(&["doctor"])
+            .1
+            .contains("optional Claude Code hook status is unknown")
+    );
     assert!(s.lastlook(&apply).1.contains("already up to date"));
     assert_eq!(fs::read_to_string(&path).unwrap(), updated);
     assert_eq!(
@@ -2880,5 +2887,114 @@ fn unusual_and_harmless_cases_behave_safely() {
         ("PowerShell", r#"Invoke-Expression "Get-Date""#),
     ] {
         s.allowed_silent(tool, command);
+    }
+}
+
+fn check_claude(s: &Sandbox, dir: &Path, expected: &str) {
+    for args in [&["doctor"][..], &["setup", ".", "--yes"]] {
+        let out = s
+            .command(env!("CARGO_BIN_EXE_lastlook"), dir)
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text
+            .lines()
+            .find(|l| l.contains("Claude Code"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(
+            line.replace('\\', "/").contains(expected),
+            "{args:?}: {text}"
+        );
+        if !expected.contains("checks gh") {
+            assert!(
+                !matches!(line.split_whitespace().next(), Some("ok" | "on")),
+                "{line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn claude_settings_precedence() {
+    let s = Sandbox::own_repo("");
+    assert!(s.lastlook(&["claude", "--yes"]).0);
+    let user = s.claude_dir.join("settings.json");
+    let original = fs::read_to_string(&user).unwrap();
+    let disabled = original.replacen('{', "{\"disableAllHooks\":true,", 1);
+    fs::write(&user, &disabled).unwrap();
+    check_claude(&s, &s.repo, "claude/settings.json");
+    let dir = s.repo.join(".claude");
+    fs::create_dir(&dir).unwrap();
+    let project = dir.join("settings.json");
+    let local = dir.join("settings.local.json");
+    let yes = r#"{"disableAllHooks":true}"#;
+    let no = r#"{"disableAllHooks":false}"#;
+    fs::write(&project, no).unwrap();
+    check_claude(&s, &s.repo, "managed settings");
+    assert_eq!(fs::read_to_string(&user).unwrap(), disabled);
+    fs::write(&user, &original).unwrap();
+    fs::write(&project, yes).unwrap();
+    check_claude(&s, &s.repo, ".claude/settings.json");
+    fs::write(&local, no).unwrap();
+    check_claude(&s, &s.repo, "managed settings");
+    fs::remove_file(&project).unwrap();
+    fs::write(&local, yes).unwrap();
+    check_claude(&s, &s.repo, "settings.local.json");
+    assert_eq!(fs::read_to_string(local).unwrap(), yes);
+    assert_eq!(fs::read_to_string(user).unwrap(), original);
+}
+
+#[test]
+fn claude_settings_errors() {
+    let s = Sandbox::own_repo("");
+    assert!(s.lastlook(&["claude", "--yes"]).0);
+    let dir = s.repo.join(".claude");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("settings.json");
+    for bad in ["{", "[]", r#"{"disableAllHooks":"false"}"#] {
+        fs::write(&file, bad).unwrap();
+        check_claude(&s, &s.repo, "invalid");
+    }
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    check_claude(&s, &s.repo, "could not read");
+    fs::write(s.claude_dir.join("settings.json"), "{").unwrap();
+    check_claude(&s, &s.repo, "invalid");
+}
+
+#[test]
+fn claude_settings_locations() {
+    let s = Sandbox::own_repo("");
+    assert!(s.lastlook(&["claude", "--yes"]).0);
+    let outside = s.root.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    check_claude(&s, &outside, "checks gh");
+    s.git(&["commit", "--allow-empty", "-qm", "start"]);
+    s.git(&["worktree", "add", "-q", "--detach", "../linked"]);
+    let child = s.repo.join("child");
+    fs::create_dir(&child).unwrap();
+    let dir = s.repo.join(".claude");
+    fs::create_dir(&dir).unwrap();
+    let yes = r#"{"disableAllHooks":true}"#;
+    fs::write(dir.join("settings.json"), yes).unwrap();
+    check_claude(&s, &child, "managed settings");
+    fs::write(dir.join("settings.local.json"), yes).unwrap();
+    for folder in [child, s.root.path().join("linked")] {
+        fs::create_dir(folder.join(".claude")).unwrap();
+        fs::write(
+            folder.join(".claude/settings.local.json"),
+            r#"{"disableAllHooks":false}"#,
+        )
+        .unwrap();
+        check_claude(
+            &s,
+            &folder,
+            if cfg!(windows) {
+                "managed settings"
+            } else {
+                "settings.local.json"
+            },
+        );
     }
 }

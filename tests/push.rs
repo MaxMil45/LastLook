@@ -1168,7 +1168,7 @@ fn has_line(text: &str, start: &str) {
 }
 
 #[test]
-fn setup_ends_with_everything_on() {
+fn setup_distinguishes_installed_from_verified() {
     let w = World::new("");
     w.unset_settings();
     assert!(w.lastlook(&["claude", "--yes"]).0);
@@ -1179,7 +1179,7 @@ fn setup_ends_with_everything_on() {
     for line in [
         "  on       1 project checked before every push",
         "  on       New projects will be checked",
-        "  on       Claude Code checks gh",
+        "  unknown  Claude Code hook status is unknown",
         "  on       File paths",
         "  on       gitleaks is installed",
         "  on       AI credit stops a push to repos of zofia",
@@ -1208,7 +1208,7 @@ fn setup_ends_with_everything_on() {
     .unwrap();
     has_line(
         &w.setup(true, &args).1,
-        "  off      Claude Code is set to run no hooks",
+        "  off      Claude Code hooks are disabled",
     );
 }
 
