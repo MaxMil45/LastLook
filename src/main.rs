@@ -32,9 +32,11 @@ use std::{
     process::ExitCode,
 };
 
+pub const VERSION: &str = env!("LASTLOOK_VERSION");
+
 /// Checks what you are about to push for things you did not mean to share.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = VERSION)]
 struct Cli {
     #[command(subcommand)]
     command: Task,
