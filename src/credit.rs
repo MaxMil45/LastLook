@@ -12,6 +12,9 @@ static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
         (?:noreply|claude|claude-code)@anthropic\.com
       | (?:noreply|codex)@openai\.com
       | cursoragent@cursor\.com
+      | amp@ampcode\.com
+      | noreply@opencode\.ai
+      | junie@jetbrains\.com
       | copilot@github\.com
       | (?:\d+\+)?copilot(?:-swe-agent)?(?:\[bot\])?@users\.noreply\.github\.com
       | (?:\d+\+)?(?:claude|cursor|devin-ai-integration|gemini-code-assist|google-labs-jules|chatgpt-codex-connector)\[bot\]@users\.noreply\.github\.com
@@ -36,19 +39,30 @@ static NAME: LazyLock<Regex> = LazyLock::new(|| {
 static TRAILER: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)^ {0,3}(?:co-?authored|assisted|generated)-by:\s*(.+?)\s*$"));
 
+// People sign off and review too, so here only an address that belongs to a tool counts.
+static SIGNED: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)^ {0,3}(?:signed-off|reviewed)-by:\s*(.+?)\s*$"));
+
 static PERSON: LazyLock<Regex> = LazyLock::new(|| re(r"^(.*?)\s*<([^<>]*)>$"));
 
 // A whole line such as "Generated with [Claude Code](https://...)", not a sentence that starts so.
 static FOOTER: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r"(?ix)^\W*(?:generated|created|written|made|built|co-?authored)\ (?:with|by|using)\ \W*
-        (?:claude(?:\ code)?|(?:openai\ )?codex|cursor|(?:github\ )?copilot|chatgpt|gemini(?:\ cli)?|aider)
-        \]?(?:\s*\(?<?https?://\S*)?\W*$",
-    )
+    re(r"(?ix)^\W*
+        (?:this\ (?:pr|pull\ request|commit|change|code|patch)\ (?:was|is)\ (?:\w+ly\ )?)?
+        (?:generated|created|written|made|built|co-?authored)\ (?:with|by|using)\ \W*
+        (?:claude(?:\ code)?(?:\ (?:opus|sonnet|haiku|fable))?(?:\ \d+(?:\.\d+)*)?
+          |(?:openai\ )?codex|cursor|(?:github\ )?copilot|chatgpt|gemini(?:\ cli)?|aider|opencode
+          |amp(?:\]?\(https?://(?:www\.)?ampcode\.com)
+        )
+        \]?(?:\s*\(?<?https?://\S*)?\W*$")
 });
 
-static SESSION: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)^claude-[a-z-]+:\s*https?://(?:[a-z0-9-]+\.)*claude\.(?:ai|com)/"));
+static SESSION: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?ix)^(?:claude-[a-z-]+:\s*https?://(?:[a-z0-9-]+\.)*claude\.(?:ai|com)/
+        |amp-thread-id:\s*https?://(?:www\.)?ampcode\.com/)",
+    )
+});
 
 fn label(text: &str) -> &'static str {
     let text = text.to_lowercase();
@@ -60,6 +74,9 @@ fn label(text: &str) -> &'static str {
         ("cursor", "Cursor"),
         ("chatgpt", "ChatGPT"),
         ("gemini", "Gemini"),
+        ("ampcode", "Amp"),
+        ("opencode", "opencode"),
+        ("junie", "Junie"),
     ] {
         if text.contains(needle) {
             return name;
@@ -70,7 +87,10 @@ fn label(text: &str) -> &'static str {
 
 /// The tool behind a commit's author or committer, if it is one.
 pub fn identity(name: &str, email: &str) -> Option<&'static str> {
-    (EMAIL.is_match(email.trim()) || NAME.is_match(name.trim()))
+    // Google's shared address sends other mail too, so it counts only with the bare name.
+    let gemini = name.trim().eq_ignore_ascii_case("gemini")
+        && email.trim().eq_ignore_ascii_case("noreply@google.com");
+    (gemini || EMAIL.is_match(email.trim()) || NAME.is_match(name.trim()))
         .then(|| label(&format!("{name} {email}")))
 }
 
@@ -85,6 +105,12 @@ pub fn in_line(line: &str) -> Option<&'static str> {
                 (NAME.is_match(value) || value.eq_ignore_ascii_case("claude")).then(|| label(value))
             }
         };
+    }
+    if let Some(found) = SIGNED.captures(line) {
+        let person = PERSON.captures(&found[1])?;
+        return EMAIL
+            .is_match(person[2].trim())
+            .then(|| label(&format!("{} {}", &person[1], &person[2])));
     }
     (FOOTER.is_match(line) || SESSION.is_match(line)).then(|| label(line))
 }
@@ -105,6 +131,19 @@ mod tests {
             "\u{1F916} Generated with [Claude Code](https://claude.com/claude-code)",
             "Generated with Codex",
             "Claude-Session: https://claude.ai/code/session_1",
+            "Co-authored-by: Amp <amp@ampcode.com>",
+            "Amp-Thread-ID: https://ampcode.com/threads/T-1",
+            "Generated with [Amp](https://ampcode.com)",
+            "Co-authored-by: opencode <noreply@opencode.ai>",
+            "Generated with [opencode](https://opencode.ai)",
+            "Co-authored-by: Junie <junie@jetbrains.com>",
+            "Co-authored-by: Gemini <noreply@google.com>",
+            "Signed-off-by: Claude <noreply@anthropic.com>",
+            "Reviewed-by: Claude <noreply@anthropic.com>",
+            "Generated with Claude Opus 5.6",
+            "Written by Claude Opus",
+            "This PR was generated with Claude Code",
+            "This pull request was partially written using ChatGPT.",
         ] {
             assert!(in_line(line).is_some(), "missed: {line}");
         }
@@ -120,6 +159,18 @@ mod tests {
             "Co-authored-by: Gemini Rossi <g@example.com>",
             "Generated with Claude fixtures from the old suite",
             "Generated by the build script",
+            "Signed-off-by: Claude Monet <claude@example.com>",
+            "Signed-off-by: Cursor Jones <cj@example.com>",
+            "Reviewed-by: Copilot fan <fan@example.com>",
+            "Co-authored-by: Gemini <gemini@example.com>",
+            "Co-authored-by: Someone Else <noreply@google.com>",
+            "Co-authored-by: Junie Park <junie@example.com>",
+            "Written by Claude Monet",
+            "Generated with amp",
+            "Made with Amp modelling tools",
+            "This PR was written by Claude Monet and me",
+            "This PR was generated with Claude Code fixtures",
+            "This change was made using cursor keys",
             "    Co-authored-by: Claude <noreply@anthropic.com>",
         ] {
             assert!(in_line(line).is_none(), "false alarm: {line}");

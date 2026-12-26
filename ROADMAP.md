@@ -5,10 +5,11 @@ What comes next, in order. Each version should be small enough to finish and use
 | | Version | What it gives you |
 |:-:|---|---|
 | ✅ | [**0.3**](https://github.com/MaxMil45/LastLook/pulls?q=is%3Amerged) | Looks inside PDFs, checks what is already on GitHub |
-| 🔨 | [**0.4**](#-04-easier-to-live-with) | Reports short enough to act on |
-| ⏳ | [**0.5**](#-05-secrets-where-nobody-looks) | Keys found inside documents |
-| ⏳ | [**0.6**](#-06-everything-a-phone-makes) | Videos, and cleaning iPhone photos and Office files |
-| ⏳ | [**0.7**](#-07-what-is-written-on-github-itself) | Pull requests, issues, comments and gists |
+| ✅ | [**0.4**](#-04-easier-to-live-with) | Reports short enough to act on |
+| 🔨 | [**0.5**](#-05-checks-you-can-trust) | Setup that says what is really on, and measured accuracy |
+| ⏳ | [**0.6**](#-06-secrets-where-nobody-looks) | Keys found inside documents |
+| ⏳ | [**0.7**](#-07-everything-a-phone-makes) | Videos, and cleaning iPhone photos and Office files |
+| ⏳ | [**0.8**](#-08-what-is-written-on-github-itself) | Pull requests, issues, comments and gists |
 | 🏁 | [**1.0**](#-10-ready-for-anyone) | Signed, and easy to install |
 
 ✅ done · 🔨 being built · ⏳ planned · 🏁 the goal
@@ -18,7 +19,7 @@ What comes next, in order. Each version should be small enough to finish and use
 
 ---
 
-## 🔨 0.4 Easier to live with
+## ✅ 0.4 Easier to live with
 
 Running 0.3 on 34 real repos found over 300 problems, mostly the same username again and again. The few
 that mattered were hard to pick out.
@@ -38,7 +39,21 @@ that mattered were hard to pick out.
 
 ---
 
-## ⏳ 0.5 Secrets where nobody looks
+## 🔨 0.5 Checks you can trust
+
+A check that is quietly off is worse than none.
+
+- [x] `lastlook doctor` and `lastlook setup` read back which checks are really on in this project.
+- [x] A labelled test set that measures what is caught and what is a false alarm.
+- [x] Credit lines from more AI tools, without catching people who share a name with one.
+- [x] `lastlook --version` says which build you are running.
+
+> [!TIP]
+> **Done when** 0.5.0 is released.
+
+---
+
+## ⏳ 0.6 Secrets where nobody looks
 
 Today gitleaks reads only what Git shows as text, so a key in a Word file goes through.
 
@@ -53,7 +68,7 @@ Today gitleaks reads only what Git shows as text, so a key in a Word file goes t
 
 ---
 
-## ⏳ 0.6 Everything a phone makes
+## ⏳ 0.7 Everything a phone makes
 
 - [ ] Find the location in MP4 and MOV videos, without reading the whole file into memory.
 - [ ] Clean HEIC photos, and try it on photos from real phones.
@@ -66,7 +81,7 @@ Today gitleaks reads only what Git shows as text, so a key in a Word file goes t
 
 ---
 
-## ⏳ 0.7 What is written on GitHub itself
+## ⏳ 0.8 What is written on GitHub itself
 
 - [ ] Check pull request descriptions, issues, comments and release notes with `lastlook github`.
 - [ ] Check gists and wikis.
