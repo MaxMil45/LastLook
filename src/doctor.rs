@@ -101,6 +101,7 @@ const SETUP: &str = "Run: lastlook setup <folder with your projects> --account <
 
 /// Returns false when something needs fixing.
 pub fn run(folders: &[PathBuf]) -> Result<bool> {
+    println!("LastLook {}\n", crate::VERSION);
     let mut visit = Visit::default();
     if let Some(missing) = git_missing() {
         visit.show(&missing);
