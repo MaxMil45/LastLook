@@ -28,7 +28,6 @@ const ARGS: &[&str] = &["hook", "agent"];
 pub enum Status {
     Active,
     Disabled(PathBuf),
-    Unverified,
     Outdated { matcher: bool, args: bool },
     Broken,
     Off,
@@ -103,35 +102,34 @@ pub fn status() -> Result<Status> {
     let user = read_settings(&path, &mut disabled)?;
     let installed = user.as_ref().map(status_in).unwrap_or(Status::Off);
     let cwd = env::current_dir().context("could not locate the current folder")?;
-    let mut project = false;
-    for folder in cwd.ancestors() {
-        if folder
-            .join(".git")
-            .try_exists()
-            .context("could not locate the project")?
-        {
-            project = true;
-            break;
-        }
-    }
     let files = [
         cwd.join(".claude/settings.json"),
         cwd.join(".claude/settings.local.json"),
     ];
     #[cfg(unix)]
-    let extra = if project { main_local(&cwd)? } else { None };
+    let extra = {
+        let mut in_project = false;
+        for folder in cwd.ancestors() {
+            if folder
+                .join(".git")
+                .try_exists()
+                .context("could not locate the project")?
+            {
+                in_project = true;
+                break;
+            }
+        }
+        if in_project { main_local(&cwd)? } else { None }
+    };
     #[cfg(not(unix))]
     let extra = None;
     for file in files.into_iter().chain(extra) {
-        if file != path && read_settings(&file, &mut disabled)?.is_some() {
-            project = true;
+        if file != path {
+            read_settings(&file, &mut disabled)?;
         }
     }
     if let Some(file) = disabled {
         return Ok(Status::Disabled(file));
-    }
-    if project && installed == Status::Active {
-        return Ok(Status::Unverified);
     }
     Ok(installed)
 }

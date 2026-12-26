@@ -324,12 +324,9 @@ fn claude_code() -> Entry {
             ),
             "Review disableAllHooks in that file and check /hooks in Claude Code",
         ),
-        claude::Status::Unverified => unknown(
-            "LastLook is installed but cannot verify managed settings or session overrides".into(),
+        claude::Status::Active => Entry::on(
+            "Claude Code checks gh commands and GitHub MCP tools before publishing, going by its settings files",
         ),
-        claude::Status::Active => {
-            Entry::on("Claude Code checks gh commands and GitHub MCP tools before publishing")
-        }
         claude::Status::Outdated { matcher, args } => Entry::not_on(
             State::Partly,
             false,

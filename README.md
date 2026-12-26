@@ -138,10 +138,9 @@ On Windows both project files come from the starting directory. On macOS and Lin
 Claude Code also reads the main checkout's local file last, including in subfolders
 and linked worktrees, subject to [the home and ownership exceptions](https://code.claude.com/docs/en/settings#where-claude-code-keeps-the-local-file-in-a-git-repository).
 
-In a project an installed hook can still show as unknown. LastLook cannot verify
-managed settings or command-line overrides. If a file is unreadable or invalid,
-fix it first. Check `/status` and `/hooks` in Claude Code to confirm the session's
-settings and hooks. Neither command edits Claude settings.
+If a file is unreadable or invalid, status shows as unknown until you fix it. Managed
+settings and command-line options are not read, and `/hooks` in Claude Code shows what
+a session really uses. Neither command edits Claude settings.
 
 ### Updating Claude Code checks
 
