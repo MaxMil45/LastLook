@@ -126,6 +126,22 @@ because others may already have a copy.
 | `lastlook claude` | Preview turning on Claude Code checks for `gh` commands and GitHub MCP PR/issue/comment/review/gist/file/merge tools, and T3 Code's pull request and issue tools (off by default; add `--yes` to enable, `--remove --yes` to turn off) |
 | `lastlook install`, `lastlook uninstall` | Turn it on or off for one project |
 
+### Checking Claude Code hooks
+
+Run `lastlook doctor` or `lastlook setup <folder> --yes` from the directory where you
+start Claude Code. The Claude line describes that directory, even when you list other
+folders for Git checks. LastLook reads the user settings, then `.claude/settings.json`
+and `.claude/settings.local.json`. The last explicit `disableAllHooks` wins, including
+`false`. If a file disables hooks, review that setting in the named file.
+
+On Windows both project files come from the starting directory. On macOS and Linux,
+Claude Code also reads the main checkout's local file last, including in subfolders
+and linked worktrees, subject to [the home and ownership exceptions](https://code.claude.com/docs/en/settings#where-claude-code-keeps-the-local-file-in-a-git-repository).
+
+If a file is unreadable or invalid, status shows as unknown until you fix it. Managed
+settings and command-line options are not read, and `/hooks` in Claude Code shows what
+a session really uses. Neither command edits Claude settings.
+
 ### Updating Claude Code checks
 
 After installing a newer LastLook, run `lastlook doctor`. If the hook is outdated or its

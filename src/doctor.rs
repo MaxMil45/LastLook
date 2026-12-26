@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 enum State {
     On,
     Partly,
+    Unknown,
     Off,
 }
 
@@ -158,6 +159,7 @@ pub fn after_setup(folders: &[PathBuf]) -> Result<()> {
                 State::On => "on",
                 State::Partly => "partly",
                 State::Off => "off",
+                State::Unknown => "unknown",
             };
             // Setup has already named every project, so a few are enough here.
             entry.print(label, 5);
@@ -302,14 +304,29 @@ fn new_projects() -> Result<Entry> {
 }
 
 fn claude_code() -> Entry {
-    match claude::status() {
-        status if status != claude::Status::Off && claude::hooks_are_off() => Entry::optional(
-            "Claude Code is set to run no hooks at all, so LastLook does not check it",
-            "Remove disableAllHooks from the Claude Code settings",
+    let unknown = |reason: String| {
+        Entry::not_on(
+            State::Unknown,
+            false,
+            format!("Claude Code hook status is unknown. {reason}"),
+            "Check /status and /hooks in Claude Code",
+        )
+    };
+    let status = match claude::status() {
+        Ok(status) => status,
+        Err(error) => return unknown(error.to_string()),
+    };
+    match status {
+        claude::Status::Disabled(path) => Entry::optional(
+            format!(
+                "Claude Code hooks are disabled by disableAllHooks in {}",
+                path.display()
+            ),
+            "Review disableAllHooks in that file and check /hooks in Claude Code",
         ),
-        claude::Status::Active => {
-            Entry::on("Claude Code checks gh commands and GitHub MCP tools before publishing")
-        }
+        claude::Status::Active => Entry::on(
+            "Claude Code checks gh commands and GitHub MCP tools before publishing, going by its settings files",
+        ),
         claude::Status::Outdated { matcher, args } => Entry::not_on(
             State::Partly,
             false,

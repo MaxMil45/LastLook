@@ -1189,7 +1189,7 @@ fn setup_ends_with_everything_on() {
     }
     let first = list(&first);
     assert!(
-        !first.contains("  off") && !first.contains("  partly"),
+        !first.contains("  off") && !first.contains("  partly") && !first.contains("  unknown"),
         "{first}"
     );
 
@@ -1208,7 +1208,7 @@ fn setup_ends_with_everything_on() {
     .unwrap();
     has_line(
         &w.setup(true, &args).1,
-        "  off      Claude Code is set to run no hooks",
+        "  off      Claude Code hooks are disabled",
     );
 }
 

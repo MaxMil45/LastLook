@@ -433,6 +433,7 @@ dependencies = [
  "lopdf",
  "quick-xml",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
