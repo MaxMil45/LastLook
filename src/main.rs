@@ -493,6 +493,21 @@ fn setup(
         println!("\nNothing has changed. Run this again with --yes to go ahead.");
         return Ok(true);
     }
+    let result = set_up(&found, accounts, new_projects, private_email);
+    // Also when something went wrong, because the steps before it are in force.
+    let shown = doctor::after_setup(folders);
+    let done = result?;
+    shown?;
+    Ok(done)
+}
+
+/// Makes the changes. Returns false when some of them could not be made.
+fn set_up(
+    found: &[PathBuf],
+    accounts: Vec<String>,
+    new_projects: bool,
+    private_email: bool,
+) -> Result<bool> {
     let folder = config::folder()?;
     fs::create_dir_all(&folder)?;
     let settings = folder.join("config.toml");
@@ -548,7 +563,7 @@ fn setup(
             }
         }
     }
-    for project in &found {
+    for project in found {
         match hooks::install(&Repo::at(project)) {
             Ok(()) => println!("  added    {}", project.display()),
             Err(e) => {

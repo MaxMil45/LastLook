@@ -73,6 +73,8 @@ Then turn it on, with your GitHub username so that it knows which repos are your
 lastlook setup ~/code --account your-name --new-projects --yes
 ```
 
+Setup ends with a list of what is checked on this computer now, what is not, and how to turn that on.
+
 If Git puts your personal email in your commits, add `--private-email` to use the private address GitHub
 gives you instead. This changes new commits only.
 

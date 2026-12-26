@@ -1124,3 +1124,221 @@ fn a_failed_secrets_check_is_reported() {
     let text = w.git(&["commit", "-m", "b"]);
     assert!(!text.contains("LastLook"), "{text}");
 }
+
+/// Setup as a new user would run it, with every tool under control.
+impl World {
+    fn setup(&self, tools: bool, args: &[&str]) -> (bool, String) {
+        let gitleaks = format!("gitleaks{}", std::env::consts::EXE_SUFFIX);
+        let mut path: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .filter(|folder| !folder.join(&gitleaks).is_file())
+            .collect();
+        if tools {
+            // Setup only asks whether it starts, and this test program starts and ends well.
+            let folder = self.root.path().join("tools");
+            fs::create_dir_all(&folder).unwrap();
+            fs::copy(std::env::current_exe().unwrap(), folder.join(&gitleaks)).unwrap();
+            path.insert(0, folder);
+        }
+        let out = self
+            .command(env!("CARGO_BIN_EXE_lastlook"), &self.repo)
+            .env("PATH", std::env::join_paths(path).unwrap())
+            .env("LOCALAPPDATA", self.root.path().join("local"))
+            .arg("setup")
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+        (out.status.success(), text)
+    }
+
+    fn root(&self) -> &str {
+        self.root.path().to_str().unwrap()
+    }
+
+    fn unset_settings(&self) {
+        fs::remove_file(self.root.path().join("home/config.toml")).unwrap();
+    }
+}
+
+fn has_line(text: &str, start: &str) {
+    assert!(
+        text.lines().any(|l| l.starts_with(start)),
+        "{start}\n{text}"
+    );
+}
+
+#[test]
+fn setup_ends_with_everything_on() {
+    let w = World::new("");
+    w.unset_settings();
+    assert!(w.lastlook(&["claude", "--yes"]).0);
+    let args = [w.root(), "--account", "zofia", "--new-projects", "--yes"];
+    let (ok, first) = w.setup(true, &args);
+    assert!(ok, "{first}");
+    let list = |text: &str| text[text.find("When LastLook checks:").unwrap()..].to_string();
+    for line in [
+        "  on       1 project checked before every push",
+        "  on       New projects will be checked",
+        "  on       Claude Code checks gh",
+        "  on       File paths",
+        "  on       gitleaks is installed",
+        "  on       AI credit stops a push to repos of zofia",
+        "  on       Your personal email gives a warning",
+    ] {
+        has_line(&first, line);
+    }
+    let first = list(&first);
+    assert!(
+        !first.contains("  off") && !first.contains("  partly"),
+        "{first}"
+    );
+
+    // A second run changes nothing, so it ends the same way.
+    let (ok, second) = w.setup(true, &args);
+    assert!(ok && second.contains("Kept your settings"), "{second}");
+    assert_eq!(first, list(&second));
+
+    // The hook is still in the settings, but Claude Code no longer runs it.
+    let settings = w.root.path().join("claude/settings.json");
+    let on = fs::read_to_string(&settings).unwrap();
+    fs::write(
+        &settings,
+        on.replacen('{', "{\"disableAllHooks\": true,", 1),
+    )
+    .unwrap();
+    has_line(
+        &w.setup(true, &args).1,
+        "  off      Claude Code is set to run no hooks",
+    );
+}
+
+#[test]
+fn setup_ends_with_what_is_missing_and_how_to_turn_it_on() {
+    let w = World::new("");
+    w.unset_settings();
+    let (ok, text) = w.setup(false, &[w.root()]);
+    assert!(ok && text.contains("Nothing has changed"), "{text}");
+    assert!(!text.contains("What it looks for"), "{text}");
+
+    let (ok, text) = w.setup(false, &[w.root(), "--yes"]);
+    assert!(ok, "{text}");
+    for line in [
+        "  on       1 project checked before every push",
+        "  off      New projects will not be checked",
+        "           Run: lastlook setup <folder with your projects> --new-projects --yes",
+        "  off      Claude Code is not set to check",
+        "           Run: lastlook claude --yes",
+        "  off      gitleaks is not installed, so secrets are NOT looked for",
+        "  partly   Your settings do not say which accounts are yours",
+        "           Add your GitHub name to accounts in ",
+    ] {
+        has_line(&text, line);
+    }
+
+    // Settings that are already there are kept, so a late --account does not count.
+    let (_, text) = w.setup(false, &[w.root(), "--account", "zofia", "--yes"]);
+    has_line(
+        &text,
+        "  partly   Your settings do not say which accounts are yours",
+    );
+}
+
+#[test]
+fn setup_lists_what_the_settings_turn_off() {
+    let w = World::new("accounts = [\"zofia\"]\nai_credit = \"allow\"\nemail = \"off\"\n");
+    let (_, text) = w.setup(false, &[w.root(), "--yes"]);
+    has_line(&text, "  off      AI credit is allowed by your settings");
+    has_line(
+        &text,
+        "  off      Your personal email is not looked for, because your settings turn",
+    );
+
+    let home = w.root.path().join("home/config.toml");
+    fs::write(&home, "accounts = [\" \"]\n").unwrap();
+    let (_, text) = w.setup(false, &[w.root(), "--yes"]);
+    has_line(&text, "  partly   Your settings do not say which accounts");
+    has_line(
+        &text,
+        "  off      Your personal email is not looked for, because your settings list",
+    );
+
+    // Such a mistake stops every push, so nothing may be called on.
+    fs::write(&home, "accounts = [\"zofia\n").unwrap();
+    let (_, text) = w.setup(false, &[w.root(), "--yes"]);
+    has_line(&text, "  off      No check can finish: ");
+    assert!(
+        !text.contains("Always on") && !text.contains("AI credit"),
+        "{text}"
+    );
+}
+
+#[test]
+fn setup_counts_skipped_projects_as_not_checked() {
+    let w = World::new("");
+    for n in 0..7 {
+        let name = format!("own{n}");
+        w.git_in(w.root.path(), &["init", "-q", &name]);
+        let dir = w.root.path().join(&name);
+        w.git_in(&dir, &["config", "core.hooksPath", ".husky"]);
+    }
+    let (ok, text) = w.setup(false, &[w.root(), "--yes"]);
+    assert!(!ok, "{text}");
+    has_line(&text, "  on       1 project checked before every push");
+    has_line(
+        &text,
+        "  off      7 projects keeping hooks in a folder of their own",
+    );
+    let list = &text[text.find("When LastLook checks:").unwrap()..];
+    assert_eq!(list.matches("own").count(), 5 + 1, "{list}");
+    assert!(list.contains("and 2 more"), "{list}");
+}
+
+#[test]
+fn setup_that_finds_no_projects_says_so() {
+    let w = World::new("");
+    let empty = w.root.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    for folder in [empty.to_str().unwrap(), "not-there"] {
+        let (ok, text) = w.setup(false, &[folder, "--yes"]);
+        assert!(ok, "{text}");
+        has_line(
+            &text,
+            "  off      No projects were found in the folders you gave",
+        );
+        assert!(!text.contains("checked before every push"), "{text}");
+    }
+}
+
+#[test]
+fn setup_that_fails_part_way_only_lists_what_is_in_force() {
+    // The settings folder cannot be made, so setup stops before it reaches any project.
+    let w = World::new("");
+    assert!(w.lastlook(&["uninstall"]).0);
+    w.unset_settings();
+    fs::remove_dir(w.root.path().join("home")).unwrap();
+    fs::write(w.root.path().join("home"), "in the way").unwrap();
+    let (ok, text) = w.setup(
+        true,
+        &[w.root(), "--account", "zofia", "--new-projects", "--yes"],
+    );
+    assert!(!ok && text.contains("could not finish"), "{text}");
+    has_line(&text, "  off      1 project not checked");
+    has_line(&text, "  off      New projects will not be checked");
+    assert!(!text.contains("AI credit stops"), "{text}");
+}
+
+#[test]
+fn setup_does_not_promise_new_projects_when_git_looks_elsewhere() {
+    for key in ["init.templateDir", "core.hooksPath"] {
+        let w = World::new("");
+        let other = w.root.path().join("shared").display().to_string();
+        w.git(&["config", "--global", key, &other]);
+        let (ok, text) = w.setup(false, &[w.root(), "--new-projects", "--yes"]);
+        assert!(!ok && text.contains("were left alone"), "{key}: {text}");
+        assert!(!text.contains("New projects will be checked"), "{text}");
+        has_line(
+            &text,
+            "  off      New projects will not be checked, because Git",
+        );
+    }
+}
