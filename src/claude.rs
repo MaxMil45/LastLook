@@ -59,6 +59,15 @@ pub fn status() -> Status {
     status_in(&value)
 }
 
+/// Claude Code can be told to run no hooks at all, and then ours does not run either.
+pub fn hooks_are_off() -> bool {
+    settings_path()
+        .ok()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .is_some_and(|value| value.get("disableAllHooks") == Some(&Value::Bool(true)))
+}
+
 fn status_in(value: &Value) -> Status {
     let Some(groups) = value
         .get("hooks")

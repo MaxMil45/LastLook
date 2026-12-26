@@ -106,20 +106,30 @@ pub enum Cover {
 
 pub fn cover(repo: &Repo) -> Result<Cover> {
     if let Some(folder) = repo.ask(&["config", "--get", "--type=path", "core.hooksPath"]) {
-        let folder = repo.top()?.join(folder);
-        let called = |name: &str| {
-            fs::read(folder.join(name)).is_ok_and(|text| {
-                String::from_utf8_lossy(&text).lines().any(|l| {
-                    !l.trim_start().starts_with('#') && l.contains(&format!("hook {name}"))
-                })
-            })
-        };
-        let all = NAMES.iter().all(|name| called(name));
-        return Ok(if all { Cover::Full } else { Cover::OwnFolder });
+        return Ok(cover_own(&repo.top()?.join(folder)));
     }
-    let folder = repo.hooks()?;
+    Ok(cover_ours(&repo.hooks()?))
+}
+
+/// For a folder that LastLook does not manage.
+fn cover_own(folder: &Path) -> Cover {
+    let called = |name: &&str| {
+        fs::read(folder.join(name)).is_ok_and(|text| {
+            String::from_utf8_lossy(&text)
+                .lines()
+                .any(|l| !l.trim_start().starts_with('#') && l.contains(&format!("hook {name}")))
+        })
+    };
+    if NAMES.iter().all(called) {
+        Cover::Full
+    } else {
+        Cover::OwnFolder
+    }
+}
+
+fn cover_ours(folder: &Path) -> Cover {
     if !NAMES.iter().all(|name| is_ours(&folder.join(name))) {
-        return Ok(Cover::None);
+        return Cover::None;
     }
     let works = |name: &&str| {
         let text = fs::read_to_string(folder.join(name)).unwrap_or_default();
@@ -127,11 +137,11 @@ pub fn cover(repo: &Repo) -> Result<Cover> {
             .find_map(|l| l.strip_prefix("lastlook='")?.strip_suffix('\''))
             .is_some_and(|exe| Path::new(&exe.replace(r"'\''", "'")).is_file())
     };
-    Ok(if NAMES.iter().all(works) {
+    if NAMES.iter().all(works) {
         Cover::Full
     } else {
         Cover::Broken
-    })
+    }
 }
 
 fn template(folder: &Path) -> (PathBuf, String) {
@@ -140,12 +150,27 @@ fn template(folder: &Path) -> (PathBuf, String) {
     (template, wanted)
 }
 
-pub fn template_is_ours(folder: &Path) -> bool {
+/// Whether projects made or cloned from now on will be checked.
+pub fn cover_new(folder: &Path) -> Cover {
+    let ask = |args: &[&str]| {
+        let start = ["config", "--global", "--get"];
+        Repo::at(".").ask(&[&start, args].concat())
+    };
+    // Git ignores the hooks in a new project when it is told to look in one folder for all of them.
+    if let Some(shared) = ask(&["--type=path", "core.hooksPath"]) {
+        let shared = Path::new(&shared);
+        return if shared.is_absolute() {
+            cover_own(shared)
+        } else {
+            Cover::OwnFolder
+        };
+    }
     let (template, wanted) = template(folder);
-    Repo::at(".").ask(&["config", "--global", "--get", "init.templateDir"]) == Some(wanted)
-        && NAMES
-            .iter()
-            .all(|name| is_ours(&template.join("hooks").join(name)))
+    match ask(&["init.templateDir"]) {
+        None => Cover::None,
+        Some(current) if current != wanted => Cover::OwnFolder,
+        Some(_) => cover_ours(&template.join("hooks")),
+    }
 }
 
 /// Makes `git init` and `git clone` add the hooks to every new project.
@@ -156,6 +181,13 @@ pub fn install_template(folder: &Path) -> Result<()> {
         && current != wanted
     {
         bail!("Git already uses a template folder ({current}), so new projects were left alone");
+    }
+    if let Some(shared) = anywhere.ask(&["config", "--global", "--get", "core.hooksPath"])
+        && cover_new(folder) == Cover::OwnFolder
+    {
+        bail!(
+            "Git takes the hooks of every project from {shared}, so new projects were left alone"
+        );
     }
     fs::create_dir_all(template.join("hooks"))?;
     for name in NAMES {

@@ -29,6 +29,7 @@ that mattered were hard to pick out.
 - [x] **`lastlook github --secrets`.** Look for keys and tokens only.
 - [x] **Fix a personal email.** When Git is set to publish one, `lastlook setup` offers to use the private
       address GitHub gives you instead.
+- [x] **Setup says what is on.** It ends with the checks that are active or missing, and how to turn each one on.
 - [x] **`lastlook doctor`.** Say what is missing: gitleaks, `gh`, settings, or projects that are not
       covered.
 

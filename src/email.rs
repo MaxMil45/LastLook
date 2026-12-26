@@ -147,6 +147,11 @@ impl Listed {
         })
     }
 
+    /// Nothing will be looked for.
+    pub fn is_empty(&self) -> bool {
+        self.patterns.is_none()
+    }
+
     pub fn find(&self, text: &[u8]) -> bool {
         self.patterns
             .as_ref()
