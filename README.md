@@ -9,7 +9,7 @@ right-click.
 ![A git push stopped by LastLook. It found the author's username in docs/setup.md, the location inside beach.jpg and a commit that credits Claude, then lists how to fix each one.](docs/push-stopped.png)
 
 It runs by itself each time you `git push`, on Windows, Mac and Linux. It is free, and your files are never
-sent anywhere. The picture is real output from a made-up project.
+sent anywhere. The picture is real output from a made-up project. [Website](https://lastlook-git.vercel.app).
 
 ## What it looks for
 
