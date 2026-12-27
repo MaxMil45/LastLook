@@ -6,27 +6,10 @@ A photo's location. A comment left in a Word file. Your real username inside a f
 Claude added as a co-author. LastLook checks for these before every push, and in any file you
 right-click.
 
-```text
-PUSH STOPPED: 2 problems in 3 new commits
+![A git push stopped by LastLook. It found the author's username in docs/setup.md, the location inside beach.jpg and a commit that credits Claude, then lists how to fix each one.](docs/push-stopped.png)
 
-  Claude is credited             commit a4f91c2e  in the message
-                                 id 5d0c1f6a92be7743
-  Your username in a path        commit b81e04d7  docs/setup.md line 19
-                                 id 91ab3f0c55d2e860
-
-  3 commits use your personal email.
-
-To fix:
-  Credit: remove it from the message, unless this project asks for AI help to be credited.
-  Path: use an example name instead, such as C:\Users\you.
-  Change the commit itself (git commit --amend for the latest, git rebase -i for older ones).
-  A new commit on top is not enough: the old one would still be published.
-  False alarm? lastlook allow <id> --reason "why it is fine"
-
-Checked: AI credit, file paths, file names, email, secrets.
-```
-
-It runs by itself each time you `git push`. Your files are never sent anywhere.
+It runs by itself each time you `git push`, on Windows, Mac and Linux. It is free, and your files are never
+sent anywhere. The picture is real output from a made-up project. [Website](https://lastlook-git.vercel.app).
 
 ## What it looks for
 
@@ -46,14 +29,15 @@ It looks at every new commit, so something you added and then deleted is still c
 UTF-16 files, which Windows PowerShell often writes and Git shows only as "Binary files differ".
 
 A commit message is checked when you commit, and again when you push, together with the messages of new
-annotated tags. If gitleaks is missing or takes longer than three seconds, the commit goes ahead quietly and
-the push says what was not checked.
+annotated tags. If gitleaks is missing or takes longer than 15 seconds, the commit goes ahead
+quietly and the push says what was not checked.
 
 ## Install
 
 Download the file for Windows, Mac or Linux from the [latest release](https://github.com/MaxMil45/LastLook/releases/latest),
 unpack it, and put `lastlook` in a folder that is on your `PATH`. It is not signed, so Windows and Mac may warn
-you the first time. `checksums.txt` lets you check the file you got.
+you the first time. `checksums.txt` lets you check the file you got. The download is 0.4.0. This page describes the
+newest code, and the [changelog](CHANGELOG.md) lists what 0.5.0 will add.
 
 Or, with [Rust](https://rustup.rs) installed:
 
@@ -61,7 +45,13 @@ Or, with [Rust](https://rustup.rs) installed:
 cargo install --git https://github.com/MaxMil45/LastLook
 ```
 
-See which projects it would cover. This changes nothing:
+Try it on any photo, document or folder first. This needs no setup and changes nothing:
+
+```sh
+lastlook file holiday.jpg
+```
+
+To check every push, see which projects it would cover. This changes nothing either:
 
 ```sh
 lastlook setup ~/code
@@ -73,7 +63,8 @@ Then turn it on, with your GitHub username so that it knows which repos are your
 lastlook setup ~/code --account your-name --new-projects --yes
 ```
 
-Setup ends with a list of what is checked on this computer now, what is not, and how to turn that on.
+From 0.5.0, setup ends with a list of what is checked on this computer now, what is not, and how to turn
+that on.
 
 If Git puts your personal email in your commits, add `--private-email` to use the private address GitHub
 gives you instead. This changes new commits only.
@@ -126,55 +117,8 @@ because others may already have a copy.
 | `lastlook claude` | Preview turning on Claude Code checks for `gh` commands and GitHub MCP PR/issue/comment/review/gist/file/merge tools, and T3 Code's pull request and issue tools (off by default; add `--yes` to enable, `--remove --yes` to turn off) |
 | `lastlook install`, `lastlook uninstall` | Turn it on or off for one project |
 
-### Checking Claude Code hooks
-
-Run `lastlook doctor` or `lastlook setup <folder> --yes` from the directory where you
-start Claude Code. The Claude line describes that directory, even when you list other
-folders for Git checks. LastLook reads the user settings, then `.claude/settings.json`
-and `.claude/settings.local.json`. The last explicit `disableAllHooks` wins, including
-`false`. If a file disables hooks, review that setting in the named file.
-
-On Windows both project files come from the starting directory. On macOS and Linux,
-Claude Code also reads the main checkout's local file last, including in subfolders
-and linked worktrees, subject to [the home and ownership exceptions](https://code.claude.com/docs/en/settings#where-claude-code-keeps-the-local-file-in-a-git-repository).
-
-If a file is unreadable or invalid, status shows as unknown until you fix it. Managed
-settings and command-line options are not read, and `/hooks` in Claude Code shows what
-a session really uses. Neither command edits Claude settings.
-
-### Updating Claude Code checks
-
-After installing a newer LastLook, run `lastlook doctor`. If the hook is outdated or its
-executable has moved, preview the change with `lastlook claude --update` and apply it with
-`lastlook claude --update --yes`. This refreshes the installed hook without changing other
-settings or your checking preferences. It leaves a current hook alone. For first-time setup,
-use `lastlook claude --yes`.
-
-LastLook checks gist descriptions, filenames and contents (`create_gist`, `update_gist`).
-It also checks single-field issue and pull request title and body edits, edited conversation
-comments, custom issue text fields, pending review submissions and review comments.
-T3 Code's own tools are checked as well: the titles, descriptions, comments, reviews, labels and branch
-names in `pull_request_create`, `pull_request_update`, `pull_request_respond`, `pull_request_review`,
-`comment_on_issue` and `create_issue`. A field LastLook does not know gives a notice.
-Text files attached with `gh release create` or `gh release upload` are checked like files in a push. Other
-files, such as programs, zips and photos, give a notice. `gh` is also found after `if`, `while`, `until`,
-`sudo`, `winpty` and `stdbuf`.
-Credit rules apply to published messages and descriptions, never to file contents.
-Gists use your personal settings without exceptions from the current repository.
-
-### Secrets in Claude Code
-
-With [gitleaks](https://github.com/gitleaks/gitleaks#stdin) installed, the Claude Code hook checks
-the text it can read, including titles, comments, commit messages and GitHub MCP file contents.
-It sends them through one local pipe per tool call. It saves no copy and reports the rule and
-location without showing the key. If gitleaks is missing, fails or takes longer than three seconds,
-the hook says secrets were not checked. Other checks still apply.
-
-For a matching checkout, the hook uses its gitleaks settings. For MCP files it also uses the original
-path and line for `lastlook allow` and `.gitleaksignore` exceptions, and honours path allowlists.
-Gitleaks sees one stream without filenames, so rules that require a filename to detect a key or
-combine path and content conditions can differ from a push. Calls targeting a different repo or
-several checkouts use no checkout-specific exceptions.
+The checks for Claude Code have [their own page](docs/claude-code.md): what they cover, how to update them and
+how to see whether they are on.
 
 ## When a project wants AI help credited
 
@@ -209,10 +153,6 @@ With `require`, credits are welcome and you get a reminder when none of the new 
   not compressed. It does not open attached files, but tells you they are there.
 - Secrets are not looked for inside photos, PDFs and Office files.
 
-## What comes next
-
-See the [roadmap](ROADMAP.md).
-
 ## How well it works on our test set
 
 We wrote 173 made-up cases: 98 that should stop or warn, and 75 that should stay quiet. With gitleaks
@@ -226,6 +166,8 @@ directly. Run it yourself (without gitleaks, the 21 cases about keys say `not te
 ```sh
 cargo test --test labelled -- --nocapture
 ```
+
+See the [roadmap](ROADMAP.md) for what comes next.
 
 ## Similar tools
 

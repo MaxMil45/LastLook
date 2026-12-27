@@ -26,12 +26,12 @@ fn row(out: &mut String, finding: &Finding) {
         .unwrap_or_default();
     let _ = writeln!(
         out,
-        "  {:<30} {commit}{}",
+        "  {:<32} {commit}{}",
         clean(&finding.what),
         clean(&finding.place)
     );
     if !finding.id.is_empty() {
-        let _ = writeln!(out, "  {:<30} id {}", "", finding.id);
+        let _ = writeln!(out, "  {:<32} id {}", "", finding.id);
     }
 }
 
