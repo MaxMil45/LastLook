@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LastLook: catch what you did not mean to share</title>
+<meta name="description" content="Checks every git push for photo locations, your username, hidden comments in documents, AI credits and keys. Runs on your computer.">
+<meta property="og:title" content="LastLook: catch what you did not mean to share">
+<meta property="og:description" content="Checks every git push for photo locations, your username, hidden comments in documents, AI credits and keys. Runs on your computer.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%231c6b3c'/%3E%3Cpath d='M4 8.5l3 3 5-7' fill='none' stroke='white' stroke-width='2'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><p class="brand">LastLook</p><a href="https://github.com/MaxMil45/LastLook">Code on GitHub</a></header>
+<main>
+<h1>Catch what you did not mean to share</h1>
+<p>A photo's location. A comment left in a Word file. Your real username inside a file. LastLook checks for these before every <code>git push</code>, and stops the push if it finds one.</p>
+<div class="go"><a class="main" href="https://github.com/MaxMil45/LastLook/releases/latest">Download</a><a href="#try">Try it on one file</a></div>
+<figure>
+<img src="push-stopped.png" width="1920" height="1092" alt="A git push stopped by LastLook. It found the author's username in docs/setup.md, the location inside beach.jpg and a commit that credits Claude, then lists how to fix each one.">
+<figcaption>Real output from a made-up project.</figcaption>
+</figure>
+<h2>What it stops</h2>
+<ul>
+<li>Your real username in a folder path, also inside files Git calls "binary".</li>
+<li>The place a photo was taken.</li>
+<li>Tracked changes, comments and hidden text in Word, Excel, PowerPoint and PDF files.</li>
+<li>Commits that credit an AI tool, unless the project asks for that.</li>
+<li>Keys and tokens, if you have <a href="https://github.com/gitleaks/gitleaks">gitleaks</a> installed.</li>
+</ul>
+<p>It warns about smaller things too, such as a private email address or a <code>.env</code> file.</p>
+<h2 id="try">Try it on one file</h2>
+<p>Download it for Windows, Mac or Linux, unpack it, and check any photo, document or folder. This needs no setup and changes nothing:</p>
+<pre tabindex="0"><code>lastlook file holiday.jpg</code></pre>
+<p>To check every push, see which projects it would cover, then <a href="https://github.com/MaxMil45/LastLook#install">turn it on</a>:</p>
+<pre tabindex="0"><code>lastlook setup ~/code</code></pre>
+<p class="soft">The download is not signed, so Windows and Mac may warn you the first time.</p>
+<h2>Limits</h2>
+<ul>
+<li>It never says a push is safe, only what it checked and what it found.</li>
+<li><code>git push --no-verify</code> skips it.</li>
+<li>It cannot look inside videos, older <code>.doc</code> files or files with a password.</li>
+</ul>
+<p>It is free, and your files are never sent anywhere.</p>
+</main>
+<footer><a href="https://github.com/MaxMil45/LastLook#what-it-looks-for">Everything it looks for</a></footer>
+</body>
+</html>
