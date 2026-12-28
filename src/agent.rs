@@ -297,13 +297,10 @@ fn check_raw(raw: &[u8]) -> Option<String> {
 }
 
 fn evaluate_targets(targets: Vec<GhTarget>, subject: &str) -> Option<String> {
-    let personal = match config::personal() {
-        Ok(personal) => personal,
-        Err(_) => {
-            return Some(notice_json(&format!(
-                "LastLook did not check this {subject} because its settings file could not be read."
-            )));
-        }
+    let Ok(personal) = config::personal() else {
+        return Some(notice_json(&format!(
+            "LastLook did not check this {subject} because its settings file could not be read."
+        )));
     };
     let emails = Listed::new(&personal).ok();
 
@@ -1330,11 +1327,12 @@ impl GhAction {
             GhAction::CommentFlag => &['d'],
             GhAction::Release | GhAction::ReleaseFiles => &['d', 'p'],
             GhAction::GistCreate => &['p', 'w'],
-            GhAction::GistEdit => &[],
             GhAction::RepoDesc => &['c'],
             GhAction::Label { is_edit: false } => &['f'],
-            GhAction::Label { is_edit: true } => &[],
-            GhAction::Project | GhAction::WorkflowRun => &[],
+            GhAction::Label { is_edit: true }
+            | GhAction::GistEdit
+            | GhAction::Project
+            | GhAction::WorkflowRun => &[],
             GhAction::Api => &['i', 'S'],
         }
     }
@@ -1371,9 +1369,8 @@ fn var_key(shell: Shell, name: &str) -> String {
 fn record_var_assignment(cmd: &Command, state: &mut WalkState) -> bool {
     match state.shell {
         Shell::Bash => {
-            let first = match cmd.words.first() {
-                Some(w) => w,
-                None => return false,
+            let Some(first) = cmd.words.first() else {
+                return false;
             };
             if first.is_dynamic() {
                 return false;
@@ -2340,7 +2337,7 @@ fn record_ps_rename(state: &mut WalkState, prog: &str, args: &[Word]) {
         },
         Some(other) => other,
         None => WrittenFile::FromDisk {
-            path: src_full.clone(),
+            path: src_full,
             display_source: s.text.clone(),
             display_target: n.text.clone(),
             via: prog.to_string(),
@@ -3085,13 +3082,7 @@ fn inspect_gh_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
     let mut i = 0;
     while i < args.len() {
         if group.is_none() {
-            if let Some((_, val)) = take_flag_value(args, &mut i, &["--repo"], Some('R'), &[]) {
-                if let Some(v) = val
-                    && !v.dynamic
-                    && !v.text.is_empty()
-                {
-                    target.repo = Some(v.text.to_string());
-                }
+            if take_repo_flag(args, &mut i, &[], &mut target) {
                 continue;
             }
             if !args[i].is_dynamic() && args[i].text.starts_with('-') {
@@ -3108,13 +3099,7 @@ fn inspect_gh_command(cmd: &Command, state: &WalkState) -> Option<GhTarget> {
             continue;
         }
         if sub.is_none() {
-            if let Some((_, val)) = take_flag_value(args, &mut i, &["--repo"], Some('R'), &[]) {
-                if let Some(v) = val
-                    && !v.dynamic
-                    && !v.text.is_empty()
-                {
-                    target.repo = Some(v.text.to_string());
-                }
+            if take_repo_flag(args, &mut i, &[], &mut target) {
                 continue;
             }
             if !args[i].is_dynamic() && args[i].text.starts_with('-') {
@@ -3533,36 +3518,26 @@ fn extract_standard_flags(
             release.extend(&args[i + 1..]);
             break;
         }
-        if let Some((_, val)) = take_flag_value(args, &mut i, &["--repo"], Some('R'), bools) {
-            if let Some(v) = val
-                && !v.dynamic
-                && !v.text.is_empty()
-            {
-                target.repo = Some(v.text.to_string());
-            }
+        if take_repo_flag(args, &mut i, bools, target) {
             continue;
         }
-        match action {
+        let taken = match action {
             GhAction::TitleAndBody => {
-                if let Some((flag, val)) =
-                    take_flag_value(args, &mut i, &["--title"], Some('t'), bools)
-                {
-                    push_inline_value(&flag, val, target);
-                    continue;
-                }
-                if let Some((flag, val)) =
-                    take_flag_value(args, &mut i, &["--body"], Some('b'), bools)
-                {
-                    push_inline_value(&flag, val, target);
-                    continue;
-                }
-                if let Some((flag, val)) =
-                    take_flag_value(args, &mut i, &["--body-file"], Some('F'), bools)
-                {
-                    push_file_value(&flag, val, stdin, state, false, target);
-                    continue;
-                }
-                if skip_non_text_flag(
+                take_text_flag(
+                    args,
+                    &mut i,
+                    bools,
+                    &[(&["--title"], Some('t')), (&["--body"], Some('b'))],
+                    target,
+                ) || take_file_flag(
+                    args,
+                    &mut i,
+                    bools,
+                    ("--body-file", 'F'),
+                    stdin,
+                    state,
+                    target,
+                ) || skip_non_text_flag(
                     state.shell,
                     args,
                     &mut i,
@@ -3585,96 +3560,75 @@ fn extract_standard_flags(
                             Some('p'),
                         ),
                     ],
-                ) {
-                    continue;
-                }
+                )
             }
             GhAction::BodyOnly => {
-                if let Some((flag, val)) =
-                    take_flag_value(args, &mut i, &["--body"], Some('b'), bools)
-                {
-                    push_inline_value(&flag, val, target);
-                    continue;
-                }
-                if let Some((flag, val)) =
-                    take_flag_value(args, &mut i, &["--body-file"], Some('F'), bools)
-                {
-                    push_file_value(&flag, val, stdin, state, false, target);
-                    continue;
-                }
+                take_text_flag(args, &mut i, bools, &[(&["--body"], Some('b'))], target)
+                    || take_file_flag(
+                        args,
+                        &mut i,
+                        bools,
+                        ("--body-file", 'F'),
+                        stdin,
+                        state,
+                        target,
+                    )
             }
             GhAction::Merge => {
-                if let Some((flag, val)) =
-                    take_flag_value(args, &mut i, &["--subject"], Some('t'), bools)
-                {
-                    push_inline_value(&flag, val, target);
-                    continue;
-                }
-                if let Some((flag, val)) =
-                    take_flag_value(args, &mut i, &["--body"], Some('b'), bools)
-                {
-                    push_inline_value(&flag, val, target);
-                    continue;
-                }
-                if let Some((flag, val)) =
-                    take_flag_value(args, &mut i, &["--body-file"], Some('F'), bools)
-                {
-                    push_file_value(&flag, val, stdin, state, false, target);
-                    continue;
-                }
-                if let Some((flag, val)) =
-                    take_flag_value(args, &mut i, &["--author-email"], Some('A'), bools)
-                {
-                    push_inline_value(&flag, val, target);
-                    continue;
-                }
-                if skip_non_text_flag(
+                take_text_flag(
+                    args,
+                    &mut i,
+                    bools,
+                    &[(&["--subject"], Some('t')), (&["--body"], Some('b'))],
+                    target,
+                ) || take_file_flag(
+                    args,
+                    &mut i,
+                    bools,
+                    ("--body-file", 'F'),
+                    stdin,
+                    state,
+                    target,
+                ) || take_text_flag(
+                    args,
+                    &mut i,
+                    bools,
+                    &[(&["--author-email"], Some('A'))],
+                    target,
+                ) || skip_non_text_flag(
                     state.shell,
                     args,
                     &mut i,
                     bools,
                     &[(&["--match-head-commit"], None)],
-                ) {
-                    continue;
-                }
+                )
             }
             GhAction::CommentFlag => {
-                if let Some((flag, val)) =
-                    take_flag_value(args, &mut i, &["--comment"], Some('c'), bools)
-                {
-                    push_inline_value(&flag, val, target);
-                    continue;
-                }
-                if skip_non_text_flag(
-                    state.shell,
+                take_text_flag(args, &mut i, bools, &[(&["--comment"], Some('c'))], target)
+                    || skip_non_text_flag(
+                        state.shell,
+                        args,
+                        &mut i,
+                        bools,
+                        &[(&["--reason"], Some('r'))],
+                    )
+            }
+            GhAction::Release | GhAction::ReleaseFiles => {
+                take_text_flag(
                     args,
                     &mut i,
                     bools,
-                    &[(&["--reason"], Some('r'))],
-                ) {
-                    continue;
-                }
-            }
-            GhAction::Release | GhAction::ReleaseFiles => {
-                if let Some((flag, val)) =
-                    take_flag_value(args, &mut i, &["--title"], Some('t'), bools)
-                {
-                    push_inline_value(&flag, val, target);
-                    continue;
-                }
-                if let Some((flag, val)) =
-                    take_flag_value(args, &mut i, &["--notes"], Some('n'), bools)
-                {
-                    push_inline_value(&flag, val, target);
-                    continue;
-                }
-                if let Some((flag, val)) =
-                    take_flag_value(args, &mut i, &["--notes-file"], Some('F'), bools)
-                {
-                    push_file_value(&flag, val, stdin, state, false, target);
-                    continue;
-                }
-                if skip_non_text_flag(
+                    &[(&["--title"], Some('t')), (&["--notes"], Some('n'))],
+                    target,
+                ) || take_file_flag(
+                    args,
+                    &mut i,
+                    bools,
+                    ("--notes-file", 'F'),
+                    stdin,
+                    state,
+                    target,
+                ) || skip_non_text_flag(
                     state.shell,
                     args,
                     &mut i,
@@ -3683,18 +3637,16 @@ fn extract_standard_flags(
                         &["--target", "--discussion-category", "--notes-start-tag"],
                         None,
                     )],
-                ) {
-                    continue;
-                }
+                )
             }
             GhAction::RepoDesc => {
-                if let Some((flag, val)) =
-                    take_flag_value(args, &mut i, &["--description"], Some('d'), bools)
-                {
-                    push_inline_value(&flag, val, target);
-                    continue;
-                }
-                if skip_non_text_flag(
+                take_text_flag(
+                    args,
+                    &mut i,
+                    bools,
+                    &[(&["--description"], Some('d'))],
+                    target,
+                ) || skip_non_text_flag(
                     state.shell,
                     args,
                     &mut i,
@@ -3711,52 +3663,39 @@ fn extract_standard_flags(
                         ],
                         None,
                     )],
-                ) {
-                    continue;
-                }
+                )
             }
             GhAction::Label { is_edit } => {
-                if let Some((flag, val)) =
-                    take_flag_value(args, &mut i, &["--description"], Some('d'), bools)
-                {
-                    push_inline_value(&flag, val, target);
-                    continue;
-                }
-                if is_edit
-                    && let Some((flag, val)) =
-                        take_flag_value(args, &mut i, &["--name"], Some('n'), bools)
-                {
-                    push_inline_value(&flag, val, target);
-                    continue;
-                }
-                if skip_non_text_flag(
-                    state.shell,
+                take_text_flag(
                     args,
                     &mut i,
                     bools,
-                    &[(&["--color"], Some('c'))],
-                ) {
-                    continue;
-                }
+                    &[(&["--description"], Some('d'))],
+                    target,
+                ) || (is_edit
+                    && take_text_flag(args, &mut i, bools, &[(&["--name"], Some('n'))], target))
+                    || skip_non_text_flag(
+                        state.shell,
+                        args,
+                        &mut i,
+                        bools,
+                        &[(&["--color"], Some('c'))],
+                    )
             }
             GhAction::Project => {
-                if let Some((flag, val)) = take_flag_value(
+                take_text_flag(
                     args,
                     &mut i,
-                    &["--title", "--readme", "--body", "--text", "--value"],
-                    None,
                     bools,
-                ) {
-                    push_inline_value(&flag, val, target);
-                    continue;
-                }
-                if let Some((flag, val)) =
-                    take_flag_value(args, &mut i, &["--description"], Some('d'), bools)
-                {
-                    push_inline_value(&flag, val, target);
-                    continue;
-                }
-                if skip_non_text_flag(
+                    &[
+                        (
+                            &["--title", "--readme", "--body", "--text", "--value"],
+                            None,
+                        ),
+                        (&["--description"], Some('d')),
+                    ],
+                    target,
+                ) || skip_non_text_flag(
                     state.shell,
                     args,
                     &mut i,
@@ -3782,13 +3721,14 @@ fn extract_standard_flags(
                         (&["--jq"], Some('q')),
                         (&["--template"], Some('t')),
                     ],
-                ) {
-                    continue;
-                }
+                )
             }
             GhAction::GistCreate | GhAction::GistEdit | GhAction::WorkflowRun | GhAction::Api => {
                 unreachable!()
             }
+        };
+        if taken {
+            continue;
         }
 
         let is_option = !args[i].is_dynamic_at_or_before(0) && args[i].text.starts_with('-');
@@ -3864,6 +3804,54 @@ fn check_release_file(word: &Word, state: &WalkState, target: &mut GhTarget) {
     }
 }
 
+/// Reads the first of these flags found at `idx` as published text. Returns whether one was there.
+fn take_text_flag(
+    args: &[Word],
+    idx: &mut usize,
+    bools: &[char],
+    flags: &[(&[&str], Option<char>)],
+    target: &mut GhTarget,
+) -> bool {
+    for &(long, short) in flags {
+        if let Some((flag, val)) = take_flag_value(args, idx, long, short, bools) {
+            push_inline_value(&flag, val, target);
+            return true;
+        }
+    }
+    false
+}
+
+/// Reads the file this flag names, if the flag is at `idx`. Returns whether it was there.
+fn take_file_flag(
+    args: &[Word],
+    idx: &mut usize,
+    bools: &[char],
+    (long, short): (&str, char),
+    stdin: Option<&Input>,
+    state: &WalkState,
+    target: &mut GhTarget,
+) -> bool {
+    let Some((flag, val)) = take_flag_value(args, idx, &[long], Some(short), bools) else {
+        return false;
+    };
+    push_file_value(&flag, val, stdin, state, false, target);
+    true
+}
+
+/// Remembers the repository `--repo` names, if the flag is at `idx`. Returns whether it was there.
+fn take_repo_flag(args: &[Word], idx: &mut usize, bools: &[char], target: &mut GhTarget) -> bool {
+    let Some((_, val)) = take_flag_value(args, idx, &["--repo"], Some('R'), bools) else {
+        return false;
+    };
+    if let Some(v) = val
+        && !v.dynamic
+        && !v.text.is_empty()
+    {
+        target.repo = Some(v.text.to_string());
+    }
+    true
+}
+
 /// Consumes a flag whose value cannot contain published prose (such as `--match-head-commit`).
 /// PowerShell splatting (`@args`) is NOT skipped because a splat can expand into text flags.
 fn skip_non_text_flag(
@@ -3907,9 +3895,7 @@ fn extract_gist_create(
                 i += 1;
                 continue;
             }
-            if let Some((flag, val)) = take_flag_value(args, &mut i, &["--desc"], Some('d'), bools)
-            {
-                push_inline_value(&flag, val, target);
+            if take_text_flag(args, &mut i, bools, &[(&["--desc"], Some('d'))], target) {
                 continue;
             }
             if let Some((_, _)) = take_flag_value(args, &mut i, &["--filename"], Some('f'), bools) {
@@ -3959,12 +3945,10 @@ fn extract_gist_edit(args: &[Word], state: &WalkState, target: &mut GhTarget) {
         if !args[i].is_dynamic() && args[i].text == "--" {
             break;
         }
-        if let Some((flag, val)) = take_flag_value(args, &mut i, &["--desc"], Some('d'), bools) {
-            push_inline_value(&flag, val, target);
+        if take_text_flag(args, &mut i, bools, &[(&["--desc"], Some('d'))], target) {
             continue;
         }
-        if let Some((flag, val)) = take_flag_value(args, &mut i, &["--add"], Some('a'), bools) {
-            push_file_value(&flag, val, None, state, false, target);
+        if take_file_flag(args, &mut i, bools, ("--add", 'a'), None, state, target) {
             continue;
         }
         if skip_non_text_flag(
@@ -4160,13 +4144,7 @@ fn extract_workflow_run(
         if !args[i].is_dynamic() && args[i].text == "--" {
             break;
         }
-        if let Some((_, val)) = take_flag_value(args, &mut i, &["--repo"], Some('R'), bools) {
-            if let Some(v) = val
-                && !v.dynamic
-                && !v.text.is_empty()
-            {
-                target.repo = Some(v.text.to_string());
-            }
+        if take_repo_flag(args, &mut i, bools, target) {
             continue;
         }
         if let Some((flag, val)) = take_flag_value(args, &mut i, &["--raw-field"], Some('f'), bools)

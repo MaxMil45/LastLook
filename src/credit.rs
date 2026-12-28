@@ -16,8 +16,13 @@ static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
       | noreply@opencode\.ai
       | junie@jetbrains\.com
       | copilot@github\.com
+      | cascade@windsurf\.ai
+      | noreply@windsurf\.com
+      | noreply@kiro\.dev
+      | kiro@amazon\.com
+      | 244629292\+kiro-agent@users\.noreply\.github\.com
       | (?:\d+\+)?copilot(?:-swe-agent)?(?:\[bot\])?@users\.noreply\.github\.com
-      | (?:\d+\+)?(?:claude|cursor|devin-ai-integration|gemini-code-assist|google-labs-jules|chatgpt-codex-connector)\[bot\]@users\.noreply\.github\.com
+      | (?:\d+\+)?(?:claude|cursor|devin-ai-integration|gemini-code-assist|google-labs-jules|windsurf-bot|chatgpt-codex-connector)\[bot\]@users\.noreply\.github\.com
     )$")
 });
 
@@ -71,6 +76,14 @@ static SESSION: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
+// Lines that Jules and Cursor's Bugbot add to a pull request. The link proves who wrote them.
+static PULL_REQUEST: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?ix)^\W*(?:
+        pr\ created\ automatically\ by\ jules\ for\ task\ \W*\d+\W*https?://jules\.google\.com/
+      | (?:<sup>)?reviewed\ by\ \[cursor\ bugbot\]\(https?://(?:www\.)?cursor\.com/
+    )")
+});
+
 fn label(text: &str) -> &'static str {
     let text = text.to_lowercase();
     for (needle, name) in [
@@ -84,6 +97,9 @@ fn label(text: &str) -> &'static str {
         ("ampcode", "Amp"),
         ("opencode", "opencode"),
         ("junie", "Junie"),
+        ("windsurf", "Windsurf"),
+        ("kiro", "Kiro"),
+        ("jules", "Jules"),
     ] {
         if text.contains(needle) {
             return name;
@@ -122,7 +138,8 @@ pub fn in_line(line: &str) -> Option<&'static str> {
             .is_match(person[2].trim())
             .then(|| label(&format!("{} {}", &person[1], &person[2])));
     }
-    (FOOTER.is_match(line) || SESSION.is_match(line)).then(|| label(line))
+    (FOOTER.is_match(line) || SESSION.is_match(line) || PULL_REQUEST.is_match(line))
+        .then(|| label(line))
 }
 
 #[cfg(test)]
@@ -156,6 +173,14 @@ mod tests {
             "Written by Claude Opus",
             "This PR was generated with Claude Code",
             "This pull request was partially written using ChatGPT.",
+            "Co-authored-by: Windsurf Cascade <cascade@windsurf.ai>",
+            "Co-Authored-By: Windsurf Cascade <noreply@windsurf.com>",
+            "Co-authored-by: windsurf-bot[bot] <189301087+windsurf-bot[bot]@users.noreply.github.com>",
+            "Co-Authored-By: Kiro <noreply@kiro.dev>",
+            "Co-authored-by: Kiro (Amazon) <kiro@amazon.com>",
+            "Co-authored-by: Kiro Agent <244629292+kiro-agent@users.noreply.github.com>",
+            "*PR created automatically by Jules for task [123](https://jules.google.com/task/123) started by @someone*",
+            "> <sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit 0123abc. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>",
         ] {
             assert!(in_line(line).is_some(), "missed: {line}");
         }
@@ -185,6 +210,11 @@ mod tests {
             "This PR was written by Claude Monet and me",
             "This PR was generated with Claude Code fixtures",
             "This change was made using cursor keys",
+            "Co-authored-by: Kiro Tanaka <kiro@example.com>",
+            "Co-authored-by: Jules Verne <jules@example.com>",
+            "PR created automatically by Jules for the summer team",
+            "Turn off Cursor Bugbot for draft pull requests",
+            "Reviewed by [Jules](https://example.com/jules)",
             "    Co-authored-by: Claude <noreply@anthropic.com>",
         ] {
             assert!(in_line(line).is_none(), "false alarm: {line}");
