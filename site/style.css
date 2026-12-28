@@ -1,0 +1,45 @@
+* { box-sizing:border-box }
+body { margin:0; color:#2b1b21; background:#fff5f3; font:17px/1.55 "Segoe UI",sans-serif }
+header,main,footer { width:min(960px,90%); margin:auto }
+nav { order:3; display:flex; justify-content:space-between; gap:8px; width:100%; background:#78203b; padding:10px 12px; font-size:15px }
+nav a { color:white }
+nav :focus-visible { outline-color:white }
+header,.go { display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap }
+header { border-bottom:5px solid #84213e; padding:20px 0 12px }
+.brand,h1,h2,code,pre { font-family:Consolas,"Courier New",monospace }
+.brand { margin:0; font-weight:bold; font-size:30px; color:#84213e; letter-spacing:-1px }
+a { color:#84213e; text-underline-offset:4px; font-weight:600 }
+a:hover { text-decoration-thickness:3px }
+:focus-visible { outline:3px solid #065dc0; outline-offset:4px }
+h1 { font-size:clamp(32px,4.7vw,56px); letter-spacing:-.055em; margin:0; line-height:1.08; text-wrap:balance }
+.intro { padding:32px 0 23px }
+.intro p { max-width:66ch; margin:16px 0 0; font-size:18px }
+.go { justify-content:start; gap:24px; margin-top:20px }
+.main { background:#84213e; color:white; padding:10px 23px; text-decoration:none }
+.main:hover { background:#57142a }
+figure { margin:0 0 32px }
+figure>a,img { display:block; width:100%; height:auto }
+figcaption,.soft { font-size:15px; color:#634952; margin-top:8px }
+section:not(.intro) { display:grid; grid-template-columns:28% minmax(0,1fr); border-top:1px solid #a07883; padding:30px 0 16px }
+h2 { font-size:23px; color:#84213e; margin:0; line-height:1.3 }
+section:not(.intro)>:not(h2) { grid-column:2; margin:0 0 18px }
+ul { padding-left:1.1em }
+li { margin-bottom:9px }
+pre { white-space:pre-wrap; background:#f4dcdf; padding:12px; overflow-wrap:anywhere }
+footer { border-top:5px solid #84213e; padding:20px 0 50px }
+@media(min-width:1050px){
+ body { display:grid; grid-template-columns:205px minmax(0,960px); gap:0 4vw; justify-content:center; padding:0 3vw }
+ header,main,footer { width:100%; margin:0 }
+ header { flex-direction:column; justify-content:start; align-items:start; padding:32px 20px; grid-row:1/3; background:#78203b; color:white; border:0 }
+ header a,.brand { color:inherit }
+ header :focus-visible { outline-color:white }
+ nav { order:0; display:grid; gap:14px; width:100%; border-block:1px solid #d695ab; padding:25px 0; margin:12px 0 }
+ h1 { font-size:clamp(40px,4vw,54px) }
+}
+@media(max-width:720px){
+ section:not(.intro) { display:block; padding:20px 0 4px }
+ h2 { margin-bottom:16px }
+ .intro p { font-size:17px }
+ header { font-size:15px; border:0; padding-bottom:0 }
+ .go { gap:16px }
+}
