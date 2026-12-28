@@ -36,8 +36,8 @@ quietly and the push says what was not checked.
 
 Download the file for Windows, Mac or Linux from the [latest release](https://github.com/MaxMil45/LastLook/releases/latest),
 unpack it, and put `lastlook` in a folder that is on your `PATH`. It is not signed, so Windows and Mac may warn
-you the first time. `checksums.txt` lets you check the file you got. The download is 0.4.0. This page describes the
-newest code, and the [changelog](CHANGELOG.md) lists what 0.5.0 will add.
+you the first time. `checksums.txt` lets you check the file you got. The [changelog](CHANGELOG.md) lists what is new
+in each version.
 
 Or, with [Rust](https://rustup.rs) installed:
 
@@ -63,7 +63,7 @@ Then turn it on, with your GitHub username so that it knows which repos are your
 lastlook setup ~/code --account your-name --new-projects --yes
 ```
 
-From 0.5.0, setup ends with a list of what is checked on this computer now, what is not, and how to turn
+Setup ends with a list of what is checked on this computer now, what is not, and how to turn
 that on.
 
 If Git puts your personal email in your commits, add `--private-email` to use the private address GitHub

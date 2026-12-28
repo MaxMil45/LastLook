@@ -2,7 +2,7 @@
 
 Notable changes to LastLook.
 
-## 0.5.0 (unreleased)
+## 0.5.0
 
 - **Identifiable builds:** `lastlook --version` and the top of `lastlook doctor` now show the Git revision and whether a build came from an untagged or modified checkout, falling back to the package version when built without Git metadata.
 - **Setup ends with active checks:** `lastlook setup --yes` now reads back which checks are on, partly on, unknown, or off on this computer, with the step to turn each missing check on.

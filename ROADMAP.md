@@ -6,7 +6,7 @@ What comes next, in order. Each version should be small enough to finish and use
 |:-:|---|---|
 | ✅ | [**0.3**](https://github.com/MaxMil45/LastLook/pulls?q=is%3Amerged) | Looks inside PDFs, checks what is already on GitHub |
 | ✅ | [**0.4**](#-04-easier-to-live-with) | Reports short enough to act on |
-| 🔨 | [**0.5**](#-05-checks-you-can-trust) | Setup that says what is really on, and measured accuracy |
+| ✅ | [**0.5**](#-05-checks-you-can-trust) | Setup that says what is really on, and measured accuracy |
 | ⏳ | [**0.6**](#-06-secrets-where-nobody-looks) | Keys found inside documents |
 | ⏳ | [**0.7**](#-07-everything-a-phone-makes) | Videos, and cleaning iPhone photos and Office files |
 | ⏳ | [**0.8**](#-08-what-is-written-on-github-itself) | Pull requests, issues, comments and gists |
@@ -39,7 +39,7 @@ that mattered were hard to pick out.
 
 ---
 
-## 🔨 0.5 Checks you can trust
+## ✅ 0.5 Checks you can trust
 
 A check that is quietly off is worse than none.
 
