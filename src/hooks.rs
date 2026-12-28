@@ -114,10 +114,14 @@ pub fn cover(repo: &Repo) -> Result<Cover> {
 /// For a folder that LastLook does not manage.
 fn cover_own(folder: &Path) -> Cover {
     let called = |name: &&str| {
+        let needle = format!("hook {name}");
         fs::read(folder.join(name)).is_ok_and(|text| {
-            String::from_utf8_lossy(&text)
-                .lines()
-                .any(|l| !l.trim_start().starts_with('#') && l.contains(&format!("hook {name}")))
+            String::from_utf8_lossy(&text).lines().any(|l| {
+                let l = l.trim_start();
+                !l.starts_with('#')
+                    && l.to_ascii_lowercase().contains("lastlook")
+                    && l.contains(&needle)
+            })
         })
     };
     if NAMES.iter().all(called) {
@@ -150,6 +154,22 @@ fn template(folder: &Path) -> (PathBuf, String) {
     (template, wanted)
 }
 
+fn same_path(a: &str, b: &str) -> bool {
+    if let (Ok(ca), Ok(cb)) = (
+        fs::canonicalize(Path::new(a)),
+        fs::canonicalize(Path::new(b)),
+    ) {
+        return ca == cb;
+    }
+    let norm = |s: &str| s.trim().replace('\\', "/").trim_end_matches('/').to_owned();
+    let (na, nb) = (norm(a), norm(b));
+    if cfg!(windows) {
+        na.eq_ignore_ascii_case(&nb)
+    } else {
+        na == nb
+    }
+}
+
 /// Whether projects made or cloned from now on will be checked.
 pub fn cover_new(folder: &Path) -> Cover {
     let ask = |args: &[&str]| {
@@ -166,9 +186,9 @@ pub fn cover_new(folder: &Path) -> Cover {
         };
     }
     let (template, wanted) = template(folder);
-    match ask(&["init.templateDir"]) {
+    match ask(&["--type=path", "init.templateDir"]) {
         None => Cover::None,
-        Some(current) if current != wanted => Cover::OwnFolder,
+        Some(current) if !same_path(&current, &wanted) => Cover::OwnFolder,
         Some(_) => cover_ours(&template.join("hooks")),
     }
 }
@@ -177,8 +197,13 @@ pub fn cover_new(folder: &Path) -> Cover {
 pub fn install_template(folder: &Path) -> Result<()> {
     let anywhere = Repo::at(folder);
     let (template, wanted) = template(folder);
-    if let Some(current) = anywhere.ask(&["config", "--global", "--get", "init.templateDir"])
-        && current != wanted
+    if let Some(current) = anywhere.ask(&[
+        "config",
+        "--global",
+        "--get",
+        "--type=path",
+        "init.templateDir",
+    ]) && !same_path(&current, &wanted)
     {
         bail!("Git already uses a template folder ({current}), so new projects were left alone");
     }
@@ -221,4 +246,37 @@ pub fn projects(folder: &Path) -> Vec<PathBuf> {
     look(folder, 3, &mut found);
     found.sort();
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_own_requires_lastlook_and_hook_name() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in NAMES {
+            fs::write(
+                dir.path().join(name),
+                format!("#!/bin/sh\necho \"not calling hook {name}\"\n"),
+            )
+            .unwrap();
+        }
+        assert_eq!(cover_own(dir.path()), Cover::OwnFolder);
+
+        for name in NAMES {
+            fs::write(
+                dir.path().join(name),
+                format!("#!/bin/sh\nlastlook hook {name} \"$@\" || exit 1\n"),
+            )
+            .unwrap();
+        }
+        assert_eq!(cover_own(dir.path()), Cover::Full);
+    }
+
+    #[test]
+    fn same_path_normalizes_separators_and_trailing_slashes() {
+        assert!(same_path("C:\\Users\\a\\template\\", "C:/Users/a/template"));
+        assert!(!same_path("/tmp/one", "/tmp/two"));
+    }
 }

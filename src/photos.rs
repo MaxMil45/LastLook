@@ -45,7 +45,11 @@ pub fn inspect(content: &[u8]) -> Result<Vec<Hidden>> {
         _ => false,
     };
     let xmp = |name: &str| filled(content, name);
-    if real(field(Tag::GPSLatitude)) || real(field(Tag::GPSLongitude)) || xmp("exif:GPSLatitude") {
+    if real(field(Tag::GPSLatitude))
+        || real(field(Tag::GPSLongitude))
+        || xmp("exif:GPSLatitude")
+        || xmp("exif:GPSLongitude")
+    {
         found.push(Hidden {
             what: LOCATION,
             weight: Weight::Stops,
@@ -55,7 +59,11 @@ pub fn inspect(content: &[u8]) -> Result<Vec<Hidden>> {
         Some(Value::Ascii(parts)) => parts.iter().any(|p| p.iter().any(|b| !b" \0".contains(b))),
         _ => false,
     };
-    if text(Tag::CameraOwnerName) || text(Tag::Artist) || xmp("aux:OwnerName") {
+    if text(Tag::CameraOwnerName)
+        || text(Tag::Artist)
+        || xmp("aux:OwnerName")
+        || has_xmp_creator(content)
+    {
         found.push(Hidden {
             what: "Name saved in a photo",
             weight: Weight::Warns,
@@ -68,6 +76,64 @@ pub fn inspect(content: &[u8]) -> Result<Vec<Hidden>> {
         });
     }
     Ok(found)
+}
+
+/// True when XMP, which is plain text inside a photo or PDF, names an author via `dc:creator`.
+pub fn has_xmp_creator(content: &[u8]) -> bool {
+    // Handles attribute form such as dc:creator="Name".
+    if filled(content, "dc:creator") {
+        return true;
+    }
+    let tag = b"<dc:creator";
+    let mut rest = content;
+    while let Some(pos) = rest.windows(tag.len()).position(|w| w == tag) {
+        let start = &rest[pos..];
+        let after = &start[tag.len()..];
+        if after
+            .first()
+            .is_some_and(|b| matches!(b, b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/'))
+            && has_creator_element(&String::from_utf8_lossy(start))
+        {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn has_creator_element(xml: &str) -> bool {
+    use quick_xml::{Reader, events::Event};
+    let mut reader = Reader::from_str(xml);
+    let mut depth: usize = 0;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(tag)) => {
+                if tag.name().as_ref() == "dc:creator" {
+                    depth += 1;
+                }
+            }
+            Ok(Event::End(tag)) => {
+                if tag.name().as_ref() == "dc:creator" {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+            }
+            Ok(Event::Text(text)) if depth > 0 => {
+                if !text.trim().is_empty() {
+                    return true;
+                }
+            }
+            Ok(Event::CData(text)) if depth > 0 => {
+                if !text.trim().is_empty() {
+                    return true;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => return false,
+            _ => {}
+        }
+    }
 }
 
 /// True when XMP, which is plain text inside the photo, has this property with a value.
@@ -208,6 +274,10 @@ fn clean_webp(content: &[u8], turned: Option<u8>) -> Result<Vec<u8>> {
     let broken = "this WebP is damaged";
     let mut out = b"RIFF\0\0\0\0WEBP".to_vec();
     let mut at = 12;
+    let mut has_vp8x = false;
+    let mut has_alph = false;
+    let mut has_iccp = false;
+    let mut dimensions: Option<(u32, u32)> = None;
     while at < content.len() {
         let head = content.get(at..at + 8).context(broken)?;
         let size = u32::from_le_bytes(head[4..].try_into()?) as usize;
@@ -219,22 +289,75 @@ fn clean_webp(content: &[u8], turned: Option<u8>) -> Result<Vec<u8>> {
             .get(at..end)
             .filter(|c| c.len() >= 8 + size)
             .context(broken)?;
+        let body = &chunk[8..8 + size];
         match &head[..4] {
             b"EXIF" | b"XMP " => {}
             b"VP8X" if size >= 10 => {
+                has_vp8x = true;
                 let start = out.len();
                 out.extend(chunk);
                 out[start + 8] &= !0b1100;
                 out[start + 8] |= if turned.is_some() { 0b1000 } else { 0 };
+            }
+            b"VP8 " => {
+                if dimensions.is_none() && body.len() >= 10 && body[3..6] == [0x9d, 0x01, 0x2a] {
+                    let w = u32::from(u16::from_le_bytes([body[6], body[7]]) & 0x3fff);
+                    let h = u32::from(u16::from_le_bytes([body[8], body[9]]) & 0x3fff);
+                    if w > 0 && h > 0 {
+                        dimensions = Some((w, h));
+                    }
+                }
+                out.extend(chunk);
+            }
+            b"VP8L" => {
+                if body.len() >= 5 && body[0] == 0x2f {
+                    let bits = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
+                    if dimensions.is_none() {
+                        dimensions = Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1));
+                    }
+                    has_alph |= (bits >> 28) & 1 != 0;
+                }
+                out.extend(chunk);
+            }
+            b"ALPH" => {
+                has_alph = true;
+                out.extend(chunk);
+            }
+            b"ICCP" => {
+                has_iccp = true;
+                out.extend(chunk);
             }
             _ => out.extend(chunk),
         }
         at = end;
     }
     if let Some(way) = turned {
-        out.extend(b"EXIF");
-        out.extend(26_u32.to_le_bytes());
-        out.extend(upright(way));
+        let mut add_exif = true;
+        if !has_vp8x {
+            if let Some((w, h)) = dimensions {
+                let mut flags = 0b1000_u8;
+                if has_alph {
+                    flags |= 0x10;
+                }
+                if has_iccp {
+                    flags |= 0x20;
+                }
+                let wm = (w - 1).to_le_bytes();
+                let hm = (h - 1).to_le_bytes();
+                let mut vp8x = Vec::with_capacity(18);
+                vp8x.extend(b"VP8X");
+                vp8x.extend(10_u32.to_le_bytes());
+                vp8x.extend([flags, 0, 0, 0, wm[0], wm[1], wm[2], hm[0], hm[1], hm[2]]);
+                out.splice(12..12, vp8x);
+            } else {
+                add_exif = false;
+            }
+        }
+        if add_exif {
+            out.extend(b"EXIF");
+            out.extend(26_u32.to_le_bytes());
+            out.extend(upright(way));
+        }
     }
     let size = u32::try_from(out.len() - 8)?;
     out[4..8].copy_from_slice(&size.to_le_bytes());

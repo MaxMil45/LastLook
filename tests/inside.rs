@@ -264,6 +264,53 @@ fn a_location_in_xmp_is_found() {
     let size = u16::try_from(xmp.len() + 2).unwrap().to_be_bytes();
     photo.splice(2..2, [&[0xff, 0xe1], &size[..], xmp].concat());
     Desk::new().stops("a.jpg", &photo, "Location");
+
+    let mut lon = jpeg(&exif(None));
+    let xmp = br#"http://ns.adobe.com/xap/1.0/ <x exif:GPSLongitude="0,7W"/>"#;
+    let size = u16::try_from(xmp.len() + 2).unwrap().to_be_bytes();
+    lon.splice(2..2, [&[0xff, 0xe1], &size[..], xmp].concat());
+    Desk::new().stops("lon.jpg", &lon, "Location");
+
+    let mut creator = jpeg(&exif(None));
+    let xmp = br#"http://ns.adobe.com/xap/1.0/ <x><dc:creator><rdf:Seq><rdf:li>Zofia</rdf:li></rdf:Seq></dc:creator></x>"#;
+    let size = u16::try_from(xmp.len() + 2).unwrap().to_be_bytes();
+    creator.splice(2..2, [&[0xff, 0xe1], &size[..], xmp].concat());
+    let text = Desk::new().passes("creator.jpg", &creator);
+    assert!(text.contains("Name saved in a photo"), "{text}");
+}
+
+#[test]
+fn cleaning_simple_webp_without_vp8x_emits_vp8x_for_orientation() {
+    let chunk = |kind: &[u8], body: &[u8]| {
+        let size = u32::try_from(body.len()).unwrap().to_le_bytes();
+        let gap: &[u8] = if body.len() % 2 == 1 { &[0] } else { &[] };
+        [kind, &size, body, gap].concat()
+    };
+    let details = exif(Some(51));
+    // Valid VP8 lossy frame header: 3-byte frame tag, start code 9d 01 2a, width=4, height=3.
+    let vp8 = [0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x04, 0x00, 0x03, 0x00];
+    let body = [
+        b"WEBP".to_vec(),
+        chunk(b"VP8 ", &vp8),
+        chunk(b"EXIF", &details),
+    ]
+    .concat();
+    let simple = [
+        b"RIFF".to_vec(),
+        u32::try_from(body.len()).unwrap().to_le_bytes().to_vec(),
+        body,
+    ]
+    .concat();
+    let desk = Desk::new();
+    desk.stops("simple.webp", &simple, "Location");
+    let file = desk.0.path().join("simple.webp");
+    let (ok, text) = desk.run("clean", &file);
+    assert!(ok, "{text}");
+    let copy = fs::read(desk.0.path().join("simple (clean).webp")).unwrap();
+    assert_eq!(&copy[12..16], b"VP8X", "VP8X must be inserted first");
+    assert_eq!(copy[20] & 0b1000, 0b1000, "EXIF flag must be set");
+    assert_eq!(u16::from_le_bytes([copy[24], copy[25]]), 3, "width - 1");
+    assert_eq!(u16::from_le_bytes([copy[27], copy[28]]), 2, "height - 1");
 }
 
 #[test]
@@ -330,6 +377,14 @@ fn hidden_sheets_and_speaker_notes_give_a_warning() {
             .contains("Speaker notes")
     );
     assert!(!desk.passes("a.pptx", &notes("")).contains("Speaker notes"));
+    let self_closing_fld = office(&[(
+        "ppt/notesSlides/notesSlide1.xml",
+        b"<p:notes xmlns:p='p' xmlns:a='a'><a:fld/><a:r><a:t>remember</a:t></a:r></p:notes>",
+    )]);
+    assert!(
+        desk.passes("b.pptx", &self_closing_fld)
+            .contains("Speaker notes")
+    );
 }
 
 #[test]
@@ -436,6 +491,20 @@ fn details_and_pictures_in_a_pdf_are_found() {
     let text = desk.passes("a.pdf", &xmp("<rdf:li>Zofia</rdf:li>"));
     assert!(text.contains("Author name"), "{text}");
     assert!(!desk.passes("a.pdf", &xmp("<rdf:li/>")).contains("Author"));
+    let gt_attr = with(
+        dictionary! { "Type" => "Metadata" },
+        br#"<x><dc:creator note="a>b"><rdf:Seq><rdf:li>Zofia</rdf:li></rdf:Seq></dc:creator></x>"#
+            .to_vec(),
+    );
+    assert!(
+        desk.passes("gt.pdf", &gt_attr).contains("Author name"),
+        "attribute containing '>' must not hide creator"
+    );
+    let lon_only = with(
+        dictionary! { "Type" => "Metadata" },
+        br#"<x exif:GPSLongitude="0,7W"/>"#.to_vec(),
+    );
+    desk.stops("lon.pdf", &lon_only, "Location");
     let photo = jpeg(&exif(Some(51)));
     let picture = |filter: Object| dictionary! { "Subtype" => "Image", "Filter" => filter };
     let once = with(picture("DCTDecode".into()), photo.clone());

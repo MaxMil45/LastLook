@@ -116,8 +116,9 @@ impl Look<'_> {
         // Many pages can share one enormous part, so what they unpack is added up again here.
         let mut left = MOST;
         for (number, page) in &pages {
+            let budget = left;
             let Some(rest) = pdf
-                .get_page_content_with_limit(*page, left)
+                .get_page_content_with_limit(*page, budget)
                 .ok()
                 .and_then(|content| left.checked_sub(content.len()))
             else {
@@ -127,7 +128,7 @@ impl Look<'_> {
             left = rest;
             // Letters can be stored in any order or encoding, so the pages are also read as text.
             for text in pdf
-                .extract_text_chunks_with_limit(&[*number], MOST)
+                .extract_text_chunks_with_limit(&[*number], budget)
                 .into_iter()
                 .flatten()
             {
@@ -229,10 +230,13 @@ impl Look<'_> {
         };
         if is(b"Type", b"Metadata") {
             let xml = crate::scan::decode(&content).unwrap_or_default();
-            if photos::filled(xml.as_bytes(), "exif:GPSLatitude") {
+            let bytes = xml.as_bytes();
+            if photos::filled(bytes, "exif:GPSLatitude")
+                || photos::filled(bytes, "exif:GPSLongitude")
+            {
                 self.add(photos::LOCATION, Weight::Stops);
             }
-            if has_creator(&xml) {
+            if photos::has_xmp_creator(bytes) {
                 self.add("Author name", Weight::Warns);
             }
         }
@@ -274,17 +278,4 @@ fn filled(pdf: &Document, entries: &Dictionary, key: &[u8]) -> bool {
                 |text| !text.trim().is_empty(),
             )
         })
-}
-
-/// True when XMP, which is XML inside the PDF, names an author.
-fn has_creator(xml: &str) -> bool {
-    let Some((_, rest)) = xml.split_once("<dc:creator") else {
-        return false;
-    };
-    let names = rest.split("</dc:creator").next().unwrap_or_default();
-    names
-        .split('>')
-        .skip(1)
-        .filter_map(|part| part.split('<').next())
-        .any(|text| !text.trim().is_empty())
 }

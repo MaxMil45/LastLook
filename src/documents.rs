@@ -118,7 +118,7 @@ fn read(xml: &str, name: &str) -> Result<Seen> {
     let mut runs: Vec<Run> = vec![];
     let mut inside: Vec<String> = vec![];
     // PowerPoint puts the slide number on every notes page, as a field.
-    let mut field = 0;
+    let mut field: usize = 0;
     let mut reader = Reader::from_str(xml);
     loop {
         let event = reader
@@ -132,7 +132,7 @@ fn read(xml: &str, name: &str) -> Result<Seen> {
                     "r" if word => {
                         seen.hidden_text |= runs.pop().is_some_and(|r| r.hidden && r.text);
                     }
-                    "fld" => field -= 1,
+                    "fld" => field = field.saturating_sub(1),
                     _ => {}
                 }
                 inside.pop();

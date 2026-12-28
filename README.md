@@ -46,7 +46,7 @@ It looks at every new commit, so something you added and then deleted is still c
 UTF-16 files, which Windows PowerShell often writes and Git shows only as "Binary files differ".
 
 A commit message is checked when you commit, and again when you push, together with the messages of new
-annotated tags. If gitleaks is missing or takes longer than three seconds, the commit goes ahead quietly and
+annotated tags. If gitleaks is missing or takes longer than 15 seconds, the commit goes ahead quietly and
 the push says what was not checked.
 
 ## Install
@@ -167,7 +167,7 @@ Gists use your personal settings without exceptions from the current repository.
 With [gitleaks](https://github.com/gitleaks/gitleaks#stdin) installed, the Claude Code hook checks
 the text it can read, including titles, comments, commit messages and GitHub MCP file contents.
 It sends them through one local pipe per tool call. It saves no copy and reports the rule and
-location without showing the key. If gitleaks is missing, fails or takes longer than three seconds,
+location without showing the key. If gitleaks is missing, fails or takes longer than 15 seconds,
 the hook says secrets were not checked. Other checks still apply.
 
 For a matching checkout, the hook uses its gitleaks settings. For MCP files it also uses the original
