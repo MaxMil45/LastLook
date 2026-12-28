@@ -138,7 +138,7 @@ fn summary(looks: &[Look], full: bool, only_secrets: bool) -> String {
                 "{:<wide$}  {:>7}  {:>14}  {:>8}  {}",
                 look.name,
                 look.secrets.len(),
-                look.problems - look.secrets.len(),
+                look.problems.saturating_sub(look.secrets.len()),
                 look.warnings,
                 look.missed.unwrap_or_default()
             );

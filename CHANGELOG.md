@@ -12,6 +12,10 @@ Notable changes to LastLook.
 - **Labelled test set:** Added a 173-case labelled test set (`tests/labelled.rs`) measuring detection coverage and false alarms across commits, files, photos, Office files, PDFs, text, and Claude Code hooks.
 - **More AI credit lines:** Credits from Amp, opencode, Junie, Windsurf, Kiro and Gemini's `noreply@google.com` address, the lines Jules and Cursor Bugbot add to pull requests, footers that name a Claude model, `Assisted-by: Claude:model`, "This PR was generated with ..." and sign-offs or reviews made with an AI tool's own address are now found. People who share a name with a tool still pass.
 - **Secrets are still checked on a busy computer:** The check for a commit message or one Claude Code call now waits up to 15 seconds for gitleaks instead of 3. It normally takes under a second. Before, a busy computer could skip the check and say so only in a notice.
+- **More hidden names and places:** A longitude without a latitude, and an author saved in a photo's or PDF's XMP details, are now found.
+- **Cleaned WebP pictures stay upright:** Cleaning a simple WebP photo that is stored sideways now keeps the note that turns it, in a form that other programs read.
+- **Hook status is more exact:** A hook that only mentions "hook pre-commit" no longer counts as LastLook, and Git's template folder is recognised however its path is written.
+- **Speaker notes are not missed** after an empty slide number.
 
 ## 0.4.0
 
