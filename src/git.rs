@@ -204,6 +204,18 @@ impl Repo {
             .is_some()
     }
 
+    /// Whether nothing has been committed on this branch yet. A branch that exists but can't be read
+    /// is not unborn, so a damaged project still fails the check instead of passing it.
+    pub fn unborn(&self) -> bool {
+        self.ask(&["symbolic-ref", "-q", "HEAD"])
+            .is_some_and(|branch| {
+                self.ask(&["rev-parse", "--verify", "-q", "HEAD"]).is_none()
+                    && self
+                        .ask(&["rev-parse", "--git-path", &branch])
+                        .is_some_and(|file| !self.dir.join(file).exists())
+            })
+    }
+
     /// Commits the given remote is known to have, or all remotes when `remote` is `None`.
     pub fn remote_tips(&self, remote: Option<&str>) -> Result<Vec<String>> {
         let place = remote.map_or("refs/remotes".into(), |r| format!("refs/remotes/{r}"));

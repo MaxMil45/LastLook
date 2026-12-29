@@ -377,9 +377,9 @@ fn look_inside(files: &[PathBuf], list: bool) -> Result<bool> {
 
 fn check(repo: &Repo, all: bool, list: bool) -> Result<bool> {
     repo.top()?;
-    if !repo.has_commit("HEAD") {
+    if repo.unborn() {
         errln!(
-            "Nothing to check: there are no commits yet. To check files before committing, use: lastlook file <files>"
+            "Nothing to check: there are no commits on this branch yet. To check files before committing, use: lastlook file <files>"
         );
         return Ok(true);
     }

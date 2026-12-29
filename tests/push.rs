@@ -1361,6 +1361,18 @@ fn check_in_a_repo_with_no_commits_is_helpful() {
             "{args:?}: {text}"
         );
     }
+    // A damaged branch is not an empty one: nothing could be checked, so it must not pass.
+    w.git_in(&empty, &["symbolic-ref", "HEAD", "refs/heads/broken"]);
+    for content in ["1111111111111111111111111111111111111111\n", "garbage\n"] {
+        fs::write(empty.join(".git/refs/heads/broken"), content).unwrap();
+        for args in [&["check"][..], &["check", "--all"][..]] {
+            let (ok, text) = w.try_in(env!("CARGO_BIN_EXE_lastlook"), &empty, args);
+            assert!(
+                !ok && text.contains("could not finish"),
+                "{content:?} {args:?}: {text}"
+            );
+        }
+    }
     // Outside a git repo, check should still report an error.
     let outside = TempDir::new().unwrap();
     let (ok, text) = w.try_in(env!("CARGO_BIN_EXE_lastlook"), outside.path(), &["check"]);
