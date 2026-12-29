@@ -145,17 +145,17 @@ pub fn run() {
     }
     if raw.len() as u64 > MAX_STDIN {
         if let Some(output) = oversized_stdin_fallback(&raw) {
-            println!("{output}");
+            outln!("{output}");
         }
         return;
     }
 
     match std::panic::catch_unwind(|| check_raw(&raw)) {
-        Ok(Some(output)) => println!("{output}"),
+        Ok(Some(output)) => outln!("{output}"),
         Ok(None) => {}
         Err(_) => {
             if let Some(output) = panic_fallback(&raw) {
-                println!("{output}");
+                outln!("{output}");
             }
         }
     }
@@ -338,7 +338,7 @@ fn evaluate_targets(targets: Vec<GhTarget>, subject: &str) -> Option<String> {
         // Gists have no repository. Never borrow the checkout's exceptions.
         let (policy, top, project) = if target.is_gist {
             let project = config::Project::default();
-            (scan::policy(&personal, &project, None), None, project)
+            (scan::policy(&personal, &project, &[]), None, project)
         } else {
             target_policy(&personal, target.cwd.as_deref(), target.repo.as_deref())
         };
@@ -938,12 +938,12 @@ fn target_policy(
     repo_flag: Option<&str>,
 ) -> (scan::Policy, Option<PathBuf>, config::Project) {
     let local_repo = Repo::at(cwd.unwrap_or_else(|| Path::new(".")));
-    let origin = local_repo.ask(&["remote", "get-url", "origin"]);
+    let origins = local_repo.remote_urls("origin", false);
     let explicit = repo_flag.map(normalize_repo_url);
     // Never grant exceptions from a different checkout, even for a repo
     // whose name is a prefix of the local one.
     let local = explicit.as_ref().is_none_or(|url| {
-        origin.as_ref().is_some_and(|o| {
+        origins.iter().any(|o| {
             let canonical = |v: &str| {
                 v.trim_end_matches('/')
                     .trim_end_matches(".git")
@@ -962,7 +962,11 @@ fn target_policy(
         .as_deref()
         .and_then(|p| config::project(p).ok())
         .unwrap_or_default();
-    let policy = scan::policy(personal, &project, explicit.or(origin).as_deref());
+    let policy_urls: Vec<&str> = match &explicit {
+        Some(url) => vec![url.as_str()],
+        None => origins.iter().map(String::as_str).collect(),
+    };
+    let policy = scan::policy(personal, &project, &policy_urls);
     (policy, top, project)
 }
 

@@ -1,3 +1,21 @@
+macro_rules! outln {
+    ($($arg:tt)*) => {
+        crate::report::write_out(format_args!($($arg)*), true)
+    };
+}
+
+macro_rules! err {
+    ($($arg:tt)*) => {
+        crate::report::write_err(format_args!($($arg)*), false)
+    };
+}
+
+macro_rules! errln {
+    ($($arg:tt)*) => {
+        crate::report::write_err(format_args!($($arg)*), true)
+    };
+}
+
 mod agent;
 mod claude;
 mod config;
@@ -157,9 +175,9 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(error) => {
-            eprintln!("LastLook could not finish: {error:#}");
+            errln!("LastLook could not finish: {error:#}");
             if stops {
-                eprintln!(
+                errln!(
                     "Stopped, because nothing was checked. To go ahead anyway, add --no-verify."
                 );
             }
@@ -201,9 +219,9 @@ fn run(task: Task) -> Result<bool> {
             let result = look_inside(&files, list);
             if wait {
                 if let Err(error) = &result {
-                    eprintln!("LastLook could not finish: {error:#}");
+                    errln!("LastLook could not finish: {error:#}");
                 }
-                eprintln!("\nPress Enter to close.");
+                errln!("\nPress Enter to close.");
                 std::io::stdin().read_line(&mut String::new())?;
             }
             result
@@ -212,10 +230,10 @@ fn run(task: Task) -> Result<bool> {
             let mut done = true;
             for file in &files {
                 match files::clean(file) {
-                    Ok(copy) => println!("Made {}", copy.display()),
+                    Ok(copy) => outln!("Made {}", copy.display()),
                     Err(error) => {
                         done = false;
-                        eprintln!("{}: {error:#}", file.display());
+                        errln!("{}: {error:#}", file.display());
                     }
                 }
             }
@@ -223,12 +241,12 @@ fn run(task: Task) -> Result<bool> {
         }
         Task::RightClick { remove: true } => {
             right_click::remove()?;
-            println!("LastLook is removed from Send to.");
+            outln!("LastLook is removed from Send to.");
             Ok(true)
         }
         Task::RightClick { remove: false } => {
             right_click::add()?;
-            println!(
+            outln!(
                 "Right-click any file, then choose Send to > LastLook. In Windows 11, look under Show more options."
             );
             Ok(true)
@@ -240,12 +258,12 @@ fn run(task: Task) -> Result<bool> {
         } => claude::run(remove, update, yes),
         Task::Install => {
             hooks::install(&here)?;
-            println!("LastLook now checks every push from this project.");
+            outln!("LastLook now checks every push from this project.");
             Ok(true)
         }
         Task::Uninstall => {
             let removed = hooks::uninstall(&here)?;
-            println!(
+            outln!(
                 "{}",
                 if removed {
                     "LastLook is removed from this project."
@@ -279,8 +297,8 @@ fn run(task: Task) -> Result<bool> {
     }
 }
 
-fn origin(repo: &Repo) -> Option<String> {
-    repo.ask(&["remote", "get-url", "origin"])
+fn origin(repo: &Repo) -> Vec<String> {
+    repo.remote_urls("origin", true)
 }
 
 /// Whether Git will leave this line out of the message, as it does with its own notes in the editor.
@@ -303,7 +321,9 @@ fn message(repo: &Repo, text: &str, commit: bool) -> Result<bool> {
     let project = top
         .as_deref()
         .map_or_else(|| Ok(config::Project::default()), config::project)?;
-    let policy = scan::policy(&personal, &project, origin(repo).as_deref());
+    let origins = origin(repo);
+    let origin_refs: Vec<_> = origins.iter().map(String::as_str).collect();
+    let policy = scan::policy(&personal, &project, &origin_refs);
     let mut report = scan::text(text, &policy, &personal)?;
     scan::text_emails(
         text,
@@ -319,7 +339,7 @@ fn message(repo: &Repo, text: &str, commit: bool) -> Result<bool> {
     // Committing should stay quiet unless there is something to say. A push checks the same again,
     // and says when secrets could not be checked.
     if !commit || !report.findings.is_empty() {
-        eprint!(
+        err!(
             "{}",
             report::write(
                 &report,
@@ -351,18 +371,26 @@ fn look_inside(files: &[PathBuf], list: bool) -> Result<bool> {
         fix: Fix::Files,
         list: (!list).then_some("lastlook file --list <files>"),
     };
-    eprint!("{}", report::write(&report, &wording));
+    err!("{}", report::write(&report, &wording));
     Ok(!report.blocks() && !report.incomplete)
 }
 
 fn check(repo: &Repo, all: bool, list: bool) -> Result<bool> {
+    repo.top()?;
+    if repo.unborn() {
+        errln!(
+            "Nothing to check: there are no commits on this branch yet. To check files before committing, use: lastlook file <files>"
+        );
+        return Ok(true);
+    }
     let without = if all { vec![] } else { repo.remote_tips(None)? };
     let range = Range {
         from: vec!["HEAD".into()],
         without,
     };
-    let url = origin(repo);
-    look(None, repo, &range, url.as_deref(), |commits| Wording {
+    let urls = origin(repo);
+    let url_refs: Vec<_> = urls.iter().map(String::as_str).collect();
+    look(None, repo, &range, &url_refs, |commits| Wording {
         stopped: "FOUND",
         subject: report::commits(commits, if all { "" } else { "unpushed " }),
         fix: if all { Fix::Published } else { Fix::Commits },
@@ -378,7 +406,7 @@ fn look(
     remote: Option<&str>,
     repo: &Repo,
     range: &Range,
-    url: Option<&str>,
+    urls: &[&str],
     wording: impl FnOnce(usize) -> Wording,
 ) -> Result<bool> {
     let personal = config::personal()?;
@@ -387,12 +415,12 @@ fn look(
         repo,
         personal: &personal,
         project: &project,
-        url,
+        urls,
         remote,
         only_secrets: false,
     }
     .run(range)?;
-    eprint!("{}", report::write(&report, &wording(report.commits)));
+    err!("{}", report::write(&report, &wording(report.commits)));
     Ok(!report.blocks())
 }
 
@@ -423,7 +451,15 @@ fn pre_push(repo: &Repo, remote: &str, url: &str) -> Result<bool> {
     if range.from.is_empty() {
         return Ok(true);
     }
-    look(Some(remote), repo, &range, Some(url), |commits| Wording {
+    let mut urls = repo.configured_remote_urls(remote, true);
+    if urls.is_empty() {
+        urls.push(remote.to_string());
+    }
+    if !urls.iter().any(|u| u == url) {
+        urls.push(url.to_string());
+    }
+    let url_refs: Vec<_> = urls.iter().map(String::as_str).collect();
+    look(Some(remote), repo, &range, &url_refs, |commits| Wording {
         stopped: "PUSH STOPPED",
         subject: report::commits(commits, "new "),
         fix: Fix::Commits,
@@ -449,7 +485,7 @@ fn allow(repo: &Repo, id: &str, reason: &str) -> Result<bool> {
         .iter()
         .any(|a| a.id == id)
     {
-        println!("Already allowed.");
+        outln!("Already allowed.");
         return Ok(true);
     }
     if !text.is_empty() {
@@ -459,7 +495,7 @@ fn allow(repo: &Repo, id: &str, reason: &str) -> Result<bool> {
     text.push_str(&format!("[[allow]]\nid = \"{id}\"\nreason = {reason}\n"));
     toml::from_str::<config::Project>(&text).context("could not add this to .lastlook.toml")?;
     fs::write(&path, text)?;
-    println!(
+    outln!(
         "Allowed. This is saved in {}, which you can commit.",
         config::PROJECT_FILE
     );
@@ -476,14 +512,14 @@ fn setup(
     let mut found: Vec<_> = folders.iter().flat_map(|f| hooks::projects(f)).collect();
     found.dedup();
     if !yes {
-        println!(
+        outln!(
             "LastLook would check pushes from {}:",
             report::count(found.len(), "project")
         );
-        found.iter().for_each(|p| println!("  {}", p.display()));
+        found.iter().for_each(|p| outln!("  {}", p.display()));
         if let Address::Personal(address) = email::of_computer() {
-            println!("\nGit publishes {address} in every commit you make.");
-            println!(
+            outln!("\nGit publishes {address} in every commit you make.");
+            outln!(
                 "{}",
                 if private_email {
                     "New commits would use your private GitHub address instead."
@@ -492,7 +528,7 @@ fn setup(
                 }
             );
         }
-        println!("\nNothing has changed. Run this again with --yes to go ahead.");
+        outln!("\nNothing has changed. Run this again with --yes to go ahead.");
         return Ok(true);
     }
     let result = set_up(&found, accounts, new_projects, private_email);
@@ -514,7 +550,7 @@ fn set_up(
     fs::create_dir_all(&folder)?;
     let settings = folder.join("config.toml");
     if settings.exists() {
-        println!("Kept your settings in {}", settings.display());
+        outln!("Kept your settings in {}", settings.display());
     } else {
         let email = Repo::at(".").ask(&["config", "--global", "user.email"]);
         let emails: Vec<_> = email
@@ -536,16 +572,16 @@ fn set_up(
                 list(emails)
             ),
         )?;
-        println!("Wrote your settings to {}", settings.display());
+        outln!("Wrote your settings to {}", settings.display());
         if accounts.is_empty() {
-            println!("No --account given, so AI credits will only give a warning.");
+            outln!("No --account given, so AI credits will only give a warning.");
         }
     }
     let mut failed = false;
     if private_email && let old @ (Address::Personal(_) | Address::Missing) = email::of_computer() {
         match email::make_private() {
             Ok(address) => {
-                println!("New commits will use {address}. Older ones keep the address they have.");
+                outln!("New commits will use {address}. Older ones keep the address they have.");
                 // Settings from an earlier setup may not know about the address yet.
                 if let Address::Personal(old) = old
                     && !config::personal()?
@@ -553,7 +589,7 @@ fn set_up(
                         .iter()
                         .any(|e| e.eq_ignore_ascii_case(&old))
                 {
-                    println!(
+                    outln!(
                         "To be warned about {old}, add it to emails in {}",
                         settings.display()
                     );
@@ -561,25 +597,25 @@ fn set_up(
             }
             Err(e) => {
                 failed = true;
-                println!("Your email address was not changed: {e:#}");
+                outln!("Your email address was not changed: {e:#}");
             }
         }
     }
     for project in found {
         match hooks::install(&Repo::at(project)) {
-            Ok(()) => println!("  added    {}", project.display()),
+            Ok(()) => outln!("  added    {}", project.display()),
             Err(e) => {
                 failed = true;
-                println!("  skipped  {}: {e:#}", project.display());
+                outln!("  skipped  {}: {e:#}", project.display());
             }
         }
     }
     if new_projects {
         match hooks::install_template(&folder) {
-            Ok(()) => println!("New projects will be checked too."),
+            Ok(()) => outln!("New projects will be checked too."),
             Err(e) => {
                 failed = true;
-                println!("{e:#}");
+                outln!("{e:#}");
             }
         }
     }

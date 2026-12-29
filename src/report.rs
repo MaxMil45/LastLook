@@ -1,7 +1,47 @@
 //! Turns a report into words. Never says "safe", and never repeats what was found.
 
 use crate::scan::{Finding, Kind, Report};
-use std::{collections::HashSet, fmt::Write};
+use std::{
+    collections::HashSet,
+    fmt::{self, Write as _},
+    io::{self, Write as _},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+static STDOUT_CLOSED: AtomicBool = AtomicBool::new(false);
+static STDERR_CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// Prints to stdout without panicking if the consumer closes the pipe early (e.g. `| head`).
+pub fn write_out(args: fmt::Arguments<'_>, newline: bool) {
+    if STDOUT_CLOSED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut out = io::stdout().lock();
+    let res = if newline {
+        writeln!(out, "{args}")
+    } else {
+        write!(out, "{args}")
+    };
+    if res.is_err() {
+        STDOUT_CLOSED.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Prints to stderr without panicking if the consumer closes the pipe early.
+pub fn write_err(args: fmt::Arguments<'_>, newline: bool) {
+    if STDERR_CLOSED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut err = io::stderr().lock();
+    let res = if newline {
+        writeln!(err, "{args}")
+    } else {
+        write!(err, "{args}")
+    };
+    if res.is_err() {
+        STDERR_CLOSED.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Up to this many problems of one kind are all shown. With more, only the first few are.
 const MANY: usize = 10;
@@ -147,6 +187,10 @@ pub fn write(report: &Report, wording: &Wording) -> String {
             out,
             "{gap}  {} {use_} your personal email.",
             commits(emails.len(), "")
+        );
+        let _ = writeln!(
+            out,
+            "  For a private address in new commits: lastlook setup <folder> --private-email --yes, or set email = \"off\" in config.toml."
         );
     }
     for note in &report.notes {

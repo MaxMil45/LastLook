@@ -7,11 +7,18 @@ fn shortcut() -> Result<PathBuf> {
     if !cfg!(windows) {
         bail!("the right-click menu only works on Windows. Use: lastlook file <files>");
     }
-    let base = env::var_os("APPDATA").context("could not find your settings folder")?;
+    let base = env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .context("could not find your settings folder")?;
     Ok(PathBuf::from(base).join(r"Microsoft\Windows\SendTo\LastLook.lnk"))
 }
 
 pub fn add() -> Result<()> {
+    let link = shortcut()?;
+    if let Some(folder) = link.parent() {
+        fs::create_dir_all(folder)
+            .with_context(|| format!("could not create {}", folder.display()))?;
+    }
     // A shortcut passes file names straight to LastLook. A script would let a file name run commands.
     let out = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command"])
@@ -21,11 +28,11 @@ pub fn add() -> Result<()> {
              $s.TargetPath=$env:LASTLOOK_EXE; $s.Arguments='file --wait'; \
              $s.Description='Check for private details'; $s.Save()",
         )
-        .env("LASTLOOK_LINK", shortcut()?)
+        .env("LASTLOOK_LINK", &link)
         .env("LASTLOOK_EXE", env::current_exe()?)
         .output()
         .context("could not start PowerShell")?;
-    if !out.status.success() || !shortcut()?.is_file() {
+    if !out.status.success() || !link.is_file() {
         bail!(
             "Windows did not add the shortcut: {}",
             String::from_utf8_lossy(&out.stderr).trim()

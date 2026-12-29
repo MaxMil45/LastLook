@@ -106,9 +106,9 @@ pub fn check(names: &[String], only_secrets: bool, list: bool) -> Result<bool> {
                         });
                     let mut looks = looks.lock().expect("no other thread stops while adding");
                     if full {
-                        eprintln!("=== {name}\n{}", look.text);
+                        errln!("=== {name}\n{}", look.text);
                     } else {
-                        eprintln!("Checked {} of {}: {name}", looks.len() + 1, repos.len());
+                        errln!("Checked {} of {}: {name}", looks.len() + 1, repos.len());
                     }
                     looks.push(look);
                 }
@@ -120,7 +120,7 @@ pub fn check(names: &[String], only_secrets: bool, list: bool) -> Result<bool> {
         let weight = |l: &Look| (l.secrets.len(), l.problems, l.missed.is_some(), l.warnings);
         weight(b).cmp(&weight(a)).then_with(|| a.name.cmp(&b.name))
     });
-    eprint!("{}", summary(&looks, full, only_secrets));
+    err!("{}", summary(&looks, full, only_secrets));
     Ok(looks.iter().all(|l| l.problems == 0 && l.missed.is_none()))
 }
 
@@ -217,7 +217,7 @@ fn one(name: &str, personal: &Personal, only_secrets: bool, list: bool) -> Resul
         repo: &repo,
         personal,
         project: &project,
-        url: Some(&url),
+        urls: &[url.as_str()],
         remote: None,
         only_secrets,
     }

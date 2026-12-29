@@ -60,15 +60,15 @@ impl Entry {
     }
 
     fn print(&self, label: &str, most: usize) {
-        println!("  {label:<8} {}", report::clean(&self.what));
+        outln!("  {label:<8} {}", report::clean(&self.what));
         if !self.how.is_empty() {
-            println!("           {}", report::clean(&self.how));
+            outln!("           {}", report::clean(&self.how));
         }
         for project in self.projects.iter().take(most) {
-            println!("             {}", report::clean(project));
+            outln!("             {}", report::clean(project));
         }
         if self.projects.len() > most {
-            println!(
+            outln!(
                 "             and {} more. See them all with lastlook doctor and the same folders",
                 self.projects.len() - most
             );
@@ -101,7 +101,7 @@ const SETUP: &str = "Run: lastlook setup <folder with your projects> --account <
 
 /// Returns false when something needs fixing.
 pub fn run(folders: &[PathBuf]) -> Result<bool> {
-    println!("LastLook {}\n", crate::VERSION);
+    outln!("LastLook {}\n", crate::VERSION);
     let mut visit = Visit::default();
     if let Some(missing) = git_missing() {
         visit.show(&missing);
@@ -140,9 +140,9 @@ pub fn run(folders: &[PathBuf]) -> Result<bool> {
         visit.show(entry);
     }
     if folders.is_empty() {
-        println!("\nTo look at all your projects: lastlook doctor <folder with your projects>");
+        outln!("\nTo look at all your projects: lastlook doctor <folder with your projects>");
     }
-    println!(
+    outln!(
         "\n{}",
         match visit.problems {
             0 => "Nothing needs fixing.".into(),
@@ -166,14 +166,14 @@ pub fn after_setup(folders: &[PathBuf]) -> Result<()> {
             entry.print(label, 5);
         }
     };
-    println!("\nWhen LastLook checks:");
+    outln!("\nWhen LastLook checks:");
     if let Some(missing) = git_missing() {
         show(&[missing]);
         return Ok(());
     }
     show(&projects(folders).0);
     show(&[new_projects()?, claude_code()]);
-    println!("\nWhat it looks for:");
+    outln!("\nWhat it looks for:");
     let file = config::folder()?.join("config.toml");
     match config::personal() {
         // No check can finish without the settings, so nothing else is worth listing.

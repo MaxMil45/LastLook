@@ -208,22 +208,22 @@ pub fn run(remove: bool, update: bool, yes: bool) -> Result<bool> {
     {
         match status_in(&parsed) {
             Status::Outdated { matcher, args } => {
-                println!(
+                outln!(
                     "LastLook's Claude Code hook in {} has an older {}.",
                     path.display(),
                     describe_outdated(matcher, args)
                 );
-                println!("To update it, run: lastlook claude --update --yes");
+                outln!("To update it, run: lastlook claude --update --yes");
             }
             Status::Broken => {
-                println!(
+                outln!(
                     "LastLook's Claude Code hook in {} points to LastLook where it no longer is.",
                     path.display()
                 );
-                println!("To fix it, run: lastlook claude --update --yes");
+                outln!("To fix it, run: lastlook claude --update --yes");
             }
             _ => {
-                println!(
+                outln!(
                     "LastLook is already set to check Claude Code's gh commands and GitHub MCP tools in {}.",
                     path.display()
                 );
@@ -238,17 +238,17 @@ pub fn run(remove: bool, update: bool, yes: bool) -> Result<bool> {
     };
 
     let Some(updated) = merged else {
-        println!(
+        outln!(
             "LastLook left {} untouched because it uses formatting LastLook does not want to rewrite.",
             path.display()
         );
-        println!("Add this entry under \"hooks\" -> \"PreToolUse\" yourself:\n");
-        println!("{}", indent_block(&entry, 2));
+        outln!("Add this entry under \"hooks\" -> \"PreToolUse\" yourself:\n");
+        outln!("{}", indent_block(&entry, 2));
         return Ok(false);
     };
 
     if !yes {
-        println!(
+        outln!(
             "LastLook would {} {} to check Claude Code's gh commands and GitHub MCP tools before they publish text:",
             if existing.is_some() {
                 "update"
@@ -257,9 +257,9 @@ pub fn run(remove: bool, update: bool, yes: bool) -> Result<bool> {
             },
             path.display()
         );
-        println!("\nAdd under hooks.PreToolUse:\n{}", indent_block(&entry, 2));
-        println!("\nEverything already in that file would be kept as it is.");
-        println!("Nothing has changed. Run this again with --yes to go ahead.");
+        outln!("\nAdd under hooks.PreToolUse:\n{}", indent_block(&entry, 2));
+        outln!("\nEverything already in that file would be kept as it is.");
+        outln!("Nothing has changed. Run this again with --yes to go ahead.");
         return Ok(true);
     }
 
@@ -268,11 +268,11 @@ pub fn run(remove: bool, update: bool, yes: bool) -> Result<bool> {
             .with_context(|| format!("could not create {}", parent.display()))?;
     }
     fs::write(&path, updated).with_context(|| format!("could not write {}", path.display()))?;
-    println!(
+    outln!(
         "LastLook now checks Claude Code's gh commands and GitHub MCP tools before they publish text (in {}).",
         path.display()
     );
-    println!("To turn it off: lastlook claude --remove --yes");
+    outln!("To turn it off: lastlook claude --remove --yes");
     Ok(true)
 }
 
@@ -286,7 +286,7 @@ fn run_update(path: &Path, raw: Option<&str>, exe: &str, yes: bool) -> Result<bo
             anyhow::bail!("LastLook is not set up for Claude Code. Run: lastlook claude")
         }
         Status::Active => {
-            println!("LastLook's Claude Code hook is already up to date.");
+            outln!("LastLook's Claude Code hook is already up to date.");
             return Ok(true);
         }
         _ => {}
@@ -295,11 +295,11 @@ fn run_update(path: &Path, raw: Option<&str>, exe: &str, yes: bool) -> Result<bo
     let updated = merge_update(raw, exe)
         .context("Could not safely identify a single LastLook hook. Nothing has changed.")?;
     if !yes {
-        println!(
+        outln!(
             "LastLook would refresh its PreToolUse matcher and command in {}.",
             path.display()
         );
-        println!("Nothing has changed. Run this again with --yes to go ahead.");
+        outln!("Nothing has changed. Run this again with --yes to go ahead.");
         return Ok(true);
     }
 
@@ -317,7 +317,7 @@ fn run_update(path: &Path, raw: Option<&str>, exe: &str, yes: bool) -> Result<bo
     );
     temp.persist(&dest)
         .with_context(|| format!("Could not replace {}", path.display()))?;
-    println!("Updated LastLook's Claude Code hook in {}.", path.display());
+    outln!("Updated LastLook's Claude Code hook in {}.", path.display());
     Ok(true)
 }
 
@@ -325,51 +325,51 @@ fn run_remove(path: &Path, yes: bool) -> Result<bool> {
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            println!("LastLook is not set up for Claude Code.");
+            outln!("LastLook is not set up for Claude Code.");
             return Ok(true);
         }
         Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),
     };
 
     let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
-        println!(
+        outln!(
             "LastLook left {} untouched because it uses formatting LastLook does not want to rewrite.",
             path.display()
         );
-        println!(
+        outln!(
             "Remove the LastLook \"hook\" / \"agent\" entry from \"hooks\" -> \"PreToolUse\" yourself."
         );
         return Ok(false);
     };
 
     if !has_our_hook(&parsed) {
-        println!("LastLook is not set up for Claude Code.");
+        outln!("LastLook is not set up for Claude Code.");
         return Ok(true);
     }
 
     let Some(updated) = merge_remove(&raw) else {
-        println!(
+        outln!(
             "LastLook left {} untouched because its hooks section has an unexpected layout.",
             path.display()
         );
-        println!(
+        outln!(
             "Remove the LastLook \"hook\" / \"agent\" entry from \"hooks\" -> \"PreToolUse\" yourself."
         );
         return Ok(false);
     };
 
     if !yes {
-        println!(
+        outln!(
             "LastLook would remove its PreToolUse hook from {}.",
             path.display()
         );
-        println!("Everything else in that file would be kept as it is.");
-        println!("Nothing has changed. Run this again with --yes to go ahead.");
+        outln!("Everything else in that file would be kept as it is.");
+        outln!("Nothing has changed. Run this again with --yes to go ahead.");
         return Ok(true);
     }
 
     fs::write(path, updated).with_context(|| format!("could not write {}", path.display()))?;
-    println!(
+    outln!(
         "Removed LastLook's Claude Code hook from {}.",
         path.display()
     );

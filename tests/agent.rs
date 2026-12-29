@@ -3033,3 +3033,22 @@ fn claude_settings_locations() {
         );
     }
 }
+
+#[test]
+fn instead_of_rewrites_do_not_hide_ownership_in_agent_hook() {
+    let s = Sandbox::own_repo("");
+    // Rewrite origin away from github.com/zofia/work so `git remote get-url origin` hides the owner.
+    s.git(&[
+        "config",
+        "url.git@gh-zofia:.insteadOf",
+        "https://github.com/zofia/",
+    ]);
+    let cmd = format!("gh pr create --title \"Add\" --body \"Hello\n\n{CREDIT}\"");
+    let (code, stdout, stderr) = s.hook_tool("Bash", serde_json::json!({ "command": cmd }));
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let json: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        json["hookSpecificOutput"]["permissionDecision"], "deny",
+        "agent hook should block AI credit on own repo through insteadOf: {json}"
+    );
+}
