@@ -159,7 +159,7 @@ fn project_rules_decide_about_credit() {
 
 #[test]
 fn someone_elses_repo_only_gets_a_warning() {
-    let w = World::new("accounts = [\"zofia\"]\n");
+    let w = World::new("accounts = [\"someone-else\"]\n");
     w.commit(".lastlook.toml", "", &format!("a\n\n{CREDIT}"));
     let text = w.accepted();
     assert!(
@@ -204,6 +204,7 @@ fn personal_email_warns_or_blocks() {
     w.commit("a.txt", "a", "a");
     let text = w.accepted();
     assert!(text.contains("1 commit uses your personal email"), "{text}");
+    assert!(text.contains("--private-email"), "{text}");
     assert!(!text.contains("zofia@example.com"));
     let w = World::new("emails = [\"zofia@example.com\"]\nemail = \"block\"\n");
     w.commit("a.txt", "a", "a");
@@ -1341,4 +1342,197 @@ fn setup_does_not_promise_new_projects_when_git_looks_elsewhere() {
             "  off      New projects will not be checked, because Git",
         );
     }
+}
+
+#[test]
+fn check_in_a_repo_with_no_commits_is_helpful() {
+    let w = World::new("");
+    let empty = w.root.path().join("empty");
+    w.git_in(w.root.path(), &["init", "-q", "empty"]);
+    for args in [&["check"][..], &["check", "--all"][..]] {
+        let (ok, text) = w.try_in(env!("CARGO_BIN_EXE_lastlook"), &empty, args);
+        assert!(ok, "{args:?}: {text}");
+        assert!(
+            !text.contains("git -c failed") && !text.contains("bad revision"),
+            "{args:?}: {text}"
+        );
+        assert!(
+            text.to_lowercase().contains("no commits"),
+            "{args:?}: {text}"
+        );
+    }
+    // Outside a git repo, check should still report an error.
+    let outside = TempDir::new().unwrap();
+    let (ok, text) = w.try_in(env!("CARGO_BIN_EXE_lastlook"), outside.path(), &["check"]);
+    assert!(!ok && !text.contains("git -c failed"), "{text}");
+}
+
+#[test]
+fn closing_the_output_pipe_early_does_not_panic() {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    // 1. Truncated stdout (>128 KB so it exceeds OS pipe buffers on all platforms).
+    let w = World::new("");
+    let many = w.root.path().join("many");
+    let pad = "a".repeat(80);
+    for i in 0..1500 {
+        fs::create_dir_all(many.join(format!("proj-{i:04}-{pad}/.git"))).unwrap();
+    }
+    let mut child = w
+        .command(env!("CARGO_BIN_EXE_lastlook"), &w.repo)
+        .args(["setup", many.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut byte = [0u8; 1];
+    stdout.read_exact(&mut byte).unwrap();
+    drop(stdout);
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(
+        !err.contains("panicked") && status.code() != Some(101),
+        "stdout closed early caused panic: status={status}, stderr={err}"
+    );
+
+    // 2. Truncated stderr (>128 KB of findings from `lastlook check --list`).
+    let w = World::new("");
+    let lines = "C:\\Users\\zofia\\dev\\path\n".repeat(2500);
+    w.commit("big.txt", lines, "many paths");
+    let mut child = w
+        .command(env!("CARGO_BIN_EXE_lastlook"), &w.repo)
+        .args(["check", "--list"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut byte = [0u8; 1];
+    stderr.read_exact(&mut byte).unwrap();
+    drop(stderr);
+    let status = child.wait().unwrap();
+    assert!(
+        status.code() != Some(101),
+        "stderr closed early caused panic: status={status}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn right_click_creates_sendto_folder_when_missing() {
+    let w = World::new("");
+    let appdata = w.root.path().join("appdata");
+    fs::create_dir(&appdata).unwrap();
+    let out = w
+        .command(env!("CARGO_BIN_EXE_lastlook"), &w.repo)
+        .env("APPDATA", &appdata)
+        .arg("right-click")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    assert!(out.status.success(), "{text}");
+    let link = appdata.join(r"Microsoft\Windows\SendTo\LastLook.lnk");
+    assert!(link.is_file(), "shortcut was not created: {text}");
+
+    let out = w
+        .command(env!("CARGO_BIN_EXE_lastlook"), &w.repo)
+        .env("APPDATA", &appdata)
+        .args(["right-click", "--remove"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    assert!(out.status.success(), "{text}");
+    assert!(!link.exists(), "shortcut was not removed: {text}");
+}
+
+#[test]
+fn instead_of_rewrites_do_not_hide_repo_ownership() {
+    // 1. Local mirror insteadOf rewrite: remote.origin.url is zofia's repo, rewritten to bare path.
+    let w = World::new("accounts = [\"zofia\"]\n");
+    w.commit(".lastlook.toml", "", "remove project override");
+    w.accepted();
+
+    // commit-msg hook must treat this as zofia's own repo and stop.
+    w.write("a.txt", "a");
+    w.git(&["add", "-A"]);
+    let (ok, text) = w.try_in("git", &w.repo, &["commit", "-m", "add", "-m", CREDIT]);
+    assert!(
+        !ok && text.contains("COMMIT STOPPED"),
+        "commit-msg missed ownership through insteadOf: {text}"
+    );
+
+    // check and pre-push must treat this as zofia's own repo and stop.
+    w.commit("a.txt", "a", &format!("add\n\n{CREDIT}"));
+    let (ok, text) = w.lastlook(&["check"]);
+    assert!(
+        !ok && text.contains("FOUND: 1 problem"),
+        "check missed ownership through insteadOf: {text}"
+    );
+    w.refused("Claude is credited");
+
+    // 2. SSH host alias insteadOf that absorbs the account name.
+    let w2 = World::new("accounts = [\"zofia\"]\n");
+    w2.commit(".lastlook.toml", "", "remove project override");
+    w2.accepted();
+    let bare = w2.root.path().join("remote.git").display().to_string();
+    w2.git(&[
+        "config",
+        "--unset",
+        &format!("url.{}.insteadOf", bare.replace('\\', "/")),
+    ]);
+    w2.git(&[
+        "config",
+        "url.git@gh-zofia:.insteadOf",
+        "https://github.com/zofia/",
+    ]);
+    w2.commit("a.txt", "a", &format!("add\n\n{CREDIT}"));
+    let (ok, text) = w2.lastlook(&["check"]);
+    assert!(
+        !ok && text.contains("FOUND: 1 problem"),
+        "SSH alias insteadOf hid ownership: {text}"
+    );
+
+    // 3. Shorthand insteadOf that expands INTO zofia's GitHub URL.
+    let w3 = World::new("accounts = [\"zofia\"]\n");
+    w3.commit(".lastlook.toml", "", "remove project override");
+    w3.accepted();
+    w3.git(&["remote", "set-url", "origin", "mygh:work"]);
+    w3.git(&["config", "url.https://github.com/zofia/.insteadOf", "mygh:"]);
+    w3.commit("a.txt", "a", &format!("add\n\n{CREDIT}"));
+    let (ok, text) = w3.lastlook(&["check"]);
+    assert!(
+        !ok && text.contains("FOUND: 1 problem"),
+        "expanding insteadOf missed ownership: {text}"
+    );
+
+    // 4. Someone else's repo with insteadOf must still only warn.
+    let w4 = World::new("accounts = [\"zofia\"]\n");
+    w4.commit(".lastlook.toml", "", "remove project override");
+    w4.accepted();
+    w4.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/other/work",
+    ]);
+    let bare4 = w4.root.path().join("remote.git").display().to_string();
+    w4.git(&[
+        "config",
+        &format!("url.{}.insteadOf", bare4.replace('\\', "/")),
+        "https://github.com/other/work",
+    ]);
+    w4.commit("a.txt", "a", &format!("add\n\n{CREDIT}"));
+    let text = w4.accepted();
+    assert!(
+        text.contains("Warnings:") && text.contains("Claude is credited"),
+        "someone else's repo should only warn: {text}"
+    );
 }

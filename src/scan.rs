@@ -65,7 +65,7 @@ pub struct Policy {
 }
 
 /// A project's own rule always wins. Without one, someone else's repo only gets warnings.
-pub fn policy(personal: &Personal, project: &Project, url: Option<&str>) -> Policy {
+pub fn policy(personal: &Personal, project: &Project, urls: &[&str]) -> Policy {
     match project.ai_credit {
         Some(credit) => Policy {
             credit,
@@ -73,10 +73,12 @@ pub fn policy(personal: &Personal, project: &Project, url: Option<&str>) -> Poli
         },
         None => Policy {
             credit: personal.ai_credit,
-            strict: url.is_none_or(|url| {
-                account(url)
-                    .is_some_and(|a| personal.accounts.iter().any(|m| m.eq_ignore_ascii_case(a)))
-            }),
+            strict: urls.is_empty()
+                || urls.iter().any(|url| {
+                    account(url).is_some_and(|a| {
+                        personal.accounts.iter().any(|m| m.eq_ignore_ascii_case(a))
+                    })
+                }),
         },
     }
 }
@@ -105,7 +107,7 @@ pub struct Scan<'a> {
     pub repo: &'a Repo,
     pub personal: &'a Personal,
     pub project: &'a Project,
-    pub url: Option<&'a str>,
+    pub urls: &'a [&'a str],
     /// The remote being pushed to. `None` when nothing is being pushed.
     pub remote: Option<&'a str>,
     pub only_secrets: bool,
@@ -207,7 +209,7 @@ impl Scan<'_> {
                 tagger,
                 message,
             } = tag;
-            let policy = policy(self.personal, self.project, self.url);
+            let policy = policy(self.personal, self.project, self.urls);
             let found = text(message, &policy, self.personal)?.findings;
             report.findings.extend(found.into_iter().map(|f| Finding {
                 place: format!("in tag {name}, {}", f.place),
@@ -241,7 +243,7 @@ impl Scan<'_> {
     }
 
     fn messages(&self, commits: &[Commit], range: &Range, report: &mut Report) -> Result<()> {
-        let policy = policy(self.personal, self.project, self.url);
+        let policy = policy(self.personal, self.project, self.urls);
         if commits.is_empty() {
             return Ok(());
         }

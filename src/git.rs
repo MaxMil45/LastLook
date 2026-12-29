@@ -126,7 +126,7 @@ impl Repo {
         if !out.status.success() {
             bail!(
                 "git {} failed: {}",
-                args[0],
+                subcommand(args),
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
@@ -136,6 +136,51 @@ impl Repo {
     /// Like `run`, for questions where failure simply means no.
     pub fn ask(&self, args: &[&str]) -> Option<String> {
         self.run(args, "").ok().map(|s| s.trim_end().to_string())
+    }
+
+    /// Configured URLs for `remote` before `url.<base>.insteadOf` rewrites.
+    /// When `push` is true, `pushurl` wins over `url`, matching `git push`.
+    pub fn configured_remote_urls(&self, remote: &str, push: bool) -> Vec<String> {
+        let get = |field: &str| {
+            self.ask(&[
+                "config",
+                "--get-all",
+                "--",
+                &format!("remote.{remote}.{field}"),
+            ])
+            .map(|s| {
+                s.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(String::from)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+        };
+        if push {
+            let push_urls = get("pushurl");
+            if !push_urls.is_empty() {
+                return push_urls;
+            }
+        }
+        get("url")
+    }
+
+    /// Both the configured URL(s) and the `insteadOf`-rewritten URL for `remote`.
+    pub fn remote_urls(&self, remote: &str, push: bool) -> Vec<String> {
+        let mut urls = self.configured_remote_urls(remote, push);
+        let rewritten = if push {
+            self.ask(&["remote", "get-url", "--push", "--", remote])
+        } else {
+            self.ask(&["remote", "get-url", "--", remote])
+        };
+        if let Some(url) = rewritten
+            && !url.is_empty()
+            && !urls.contains(&url)
+        {
+            urls.push(url);
+        }
+        urls
     }
 
     pub fn top(&self) -> Result<PathBuf> {
@@ -405,6 +450,20 @@ impl Repo {
         }
         Ok(())
     }
+}
+
+fn subcommand<'a>(args: &'a [&'a str]) -> &'a str {
+    let mut i = 0;
+    while let Some(&arg) = args.get(i) {
+        if matches!(arg, "-c" | "-C") {
+            i += 2;
+        } else if arg.starts_with('-') {
+            i += 1;
+        } else {
+            return arg;
+        }
+    }
+    args.first().copied().unwrap_or_default()
 }
 
 fn file_name(raw: &[u8]) -> String {
