@@ -25,6 +25,7 @@ pub fn inspect(
     content: &[u8],
     paths: &Matcher,
     emails: &Listed,
+    capture: &mut dyn FnMut(&str),
 ) -> Option<(Vec<Hidden>, Option<Error>)> {
     let whole = |result: Result<_>| match result {
         Ok(found) => (found, None),
@@ -33,9 +34,9 @@ pub fn inspect(
     if photos::is_photo(content) {
         Some(whole(photos::inspect(content)))
     } else if documents::is_document(content) {
-        Some(whole(documents::inspect(content, paths, emails)))
+        Some(whole(documents::inspect(content, paths, emails, capture)))
     } else if pdfs::is_pdf(content) {
-        Some(pdfs::inspect(content, paths, emails))
+        Some(pdfs::inspect(content, paths, emails, capture))
     } else {
         None
     }

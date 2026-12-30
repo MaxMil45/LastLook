@@ -67,6 +67,8 @@ struct Look {
     problems: usize,
     warnings: usize,
     missed: Option<&'static str>,
+    /// Files and checks the scan had to leave out, in its own words.
+    skipped: Vec<String>,
 }
 
 /// Returns false when something was found, or when a repo could not be checked.
@@ -103,6 +105,7 @@ pub fn check(names: &[String], only_secrets: bool, list: bool) -> Result<bool> {
                             problems: 0,
                             warnings: 0,
                             missed: Some("not checked"),
+                            skipped: vec![],
                         });
                     let mut looks = looks.lock().expect("no other thread stops while adding");
                     if full {
@@ -178,8 +181,27 @@ fn summary(looks: &[Look], full: bool, only_secrets: bool) -> String {
         .iter()
         .filter_map(|l| Some(format!("{} ({})", l.name, l.missed?)))
         .collect();
+    let partial: Vec<_> = looks
+        .iter()
+        .filter(|l| l.missed.is_none() && !l.skipped.is_empty())
+        .map(|l| format!("{} ({})", l.name, l.skipped.join("; ")))
+        .collect();
+    let checked = looks.len() - missed.len() - partial.len();
+    let how = match only_secrets {
+        true => "checked for secrets only",
+        false => "fully checked",
+    };
+    let _ = writeln!(
+        out,
+        "Pre-publication coverage: {} {how}, {} not fully checked.",
+        report::count(checked, "repo"),
+        missed.len() + partial.len(),
+    );
     if !missed.is_empty() {
         let _ = writeln!(out, "NOT fully checked: {}.", missed.join(", "));
+    }
+    if !partial.is_empty() {
+        let _ = writeln!(out, "Checked in part: {}.", partial.join(", "));
     }
     if !full {
         let _ = writeln!(
@@ -205,6 +227,7 @@ fn one(name: &str, personal: &Personal, only_secrets: bool, list: bool) -> Resul
         problems: 0,
         warnings: 0,
         missed: None,
+        skipped: vec![],
     };
     if range.from.is_empty() {
         return Ok(look);
@@ -231,6 +254,7 @@ fn one(name: &str, personal: &Personal, only_secrets: bool, list: bool) -> Resul
             list: (!list).then_some("lastlook github --list account/repo"),
         },
     );
+    look.skipped = report.unchecked.iter().map(|s| report::clean(s)).collect();
     look.problems = report.findings.iter().filter(|f| f.blocks).count();
     look.warnings = report.findings.len() - look.problems;
     let secrets = report.findings.iter().filter(|f| f.kind == Kind::Secret);
@@ -249,7 +273,60 @@ fn one(name: &str, personal: &Personal, only_secrets: bool, list: bool) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::is_name;
+    use super::{Look, is_name, summary};
+
+    #[test]
+    fn summary_reports_checked_and_missed_repos_explicitly() {
+        let looks = vec![
+            Look {
+                name: "me/clean".into(),
+                text: String::new(),
+                secrets: vec![],
+                problems: 0,
+                warnings: 0,
+                missed: None,
+                skipped: vec![],
+            },
+            Look {
+                name: "me/partial".into(),
+                text: String::new(),
+                secrets: vec![],
+                problems: 0,
+                warnings: 0,
+                missed: Some("no secrets check"),
+                skipped: vec![],
+            },
+            Look {
+                name: "me/large".into(),
+                text: String::new(),
+                secrets: vec![],
+                problems: 0,
+                warnings: 0,
+                missed: None,
+                skipped: vec!["1 very large file (over 10 MB, skipped)".into()],
+            },
+        ];
+        let text = summary(&looks, false, false);
+        assert!(
+            text.contains("Pre-publication coverage: 1 repo fully checked, 2 not fully checked."),
+            "{text}"
+        );
+        assert!(
+            text.contains("NOT fully checked: me/partial (no secrets check)."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Checked in part: me/large (1 very large file (over 10 MB, skipped))."),
+            "{text}"
+        );
+        assert!(!text.to_lowercase().contains("safe"), "{text}");
+        let text = summary(&looks, false, true);
+        assert!(
+            text.contains("1 repo checked for secrets only, 2 not fully checked."),
+            "{text}"
+        );
+        assert!(!text.contains("repo fully checked"), "{text}");
+    }
 
     #[test]
     fn only_accounts_and_repos_are_accepted() {

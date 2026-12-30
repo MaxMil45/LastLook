@@ -116,3 +116,31 @@ These need a small experiment before they earn a place above.
 - Saying that something is safe. LastLook says only what it checked and what it found.
 - Helping to hide AI use where a project asks for it to be credited.
 - Rewriting published history for you. It affects everyone who uses the repo.
+
+## Readiness review · 30 December 2026
+
+**8.5/10** across core usefulness (3/3), reliability evidence (2.5/3), ease of use (1.5/2) and release readiness (1.5/2).
+
+The push hook and file checks cover unusually easy-to-miss disclosures. The planned 0.6 work needs consistent results across both entry points.
+
+- [ ] For 0.6, build paired positive and clean fixtures for Office text, PDF revisions and UTF-16. Use invented markers and include truncated and size-limited examples.
+- [ ] Run each fixture through `lastlook file` and a temporary Git push. Compare finding types and explicit skip reasons, check that no marker is printed verbatim and keep clean controls free of warnings.
+
+## What would earn 10/10
+
+A person can understand what was inspected, what was skipped and how to resolve a finding without exposing the underlying value.
+
+- [ ] **Core usefulness (3 points)** — Share extraction and redaction rules across the two entry points. Preserve their different policy decisions while giving the same file the same finding category and location.
+- [ ] **Reliability evidence (3 points)** — Extend the paired fixtures with an empty document, malformed container and an over-budget input. Assert bounded processing, explicit incomplete results and no raw test marker in logs or reports.
+- [ ] **Ease of use (2 points)** — Test a first-time user resolving a finding on a disposable copy. Explain skips separately from clean scans and verify a second scan reports the expected change.
+- [ ] **Release readiness (2 points)** — Exercise install, upgrade and removal on Windows, macOS and Linux in temporary repositories. Verify existing hooks survive. Record platform limitations, checksums and the signing decision before distribution.
+
+Reassess from 8.5/10 against the four categories above. Keep credit for existing evidence. For each completed check, record the build, environment, expected and observed result, and a link to the test or anonymised notes. Reserve full marks for demonstrated results with no unresolved critical failures in the supported workflow.
+
+## Critical review · 30 December 2026
+
+File scans and push scans now share Office text and UTF-16 files with a byte order mark; compressed historical PDF revisions remain open under 0.6.
+
+- **ADD (`partial`):** Build a **pre-publication check** on `lastlook github` listing plainly what was checked and what was skipped (never calling a repo "safe").
+- **CUT:** Defer/spin out 0.7 video GPS and HEIC photo cleaning (keep Office metadata cleaning) and defer 0.8 GitHub PR/comment/gist/wiki scraping plus the "Maybe" list until 0.6 container parity is done.
+- **Real-world run:** Test install, upgrade, and removal in temporary repos on Windows, macOS, and Linux confirming existing Git hooks survive.

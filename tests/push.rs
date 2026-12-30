@@ -956,6 +956,26 @@ fn first_id(text: &str) -> String {
 }
 
 #[test]
+fn utf16_secret_is_reported_by_both_file_and_push() {
+    let w = World::new("");
+    let key = made_up_key();
+    let text = format!("\u{feff}notes\nkey = {key}\n");
+    let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    w.commit("wide.txt", bytes, "test document");
+    let (_, file) = w.lastlook(&["file", "wide.txt"]);
+    let (ok, push) = w.push();
+    if no_scanner(&push) {
+        return assert!(file.contains("gitleaks is not installed"));
+    }
+    assert!(!ok, "{push}");
+    for report in [file, push] {
+        assert!(!report.contains(&key));
+        assert!(report.contains("wide.txt line 2"), "{report}");
+        assert!(report.contains("Possible secret"), "{report}");
+    }
+}
+
+#[test]
 fn a_key_in_a_commit_message_stops_the_push() {
     let w = World::new("");
     let key = made_up_key();

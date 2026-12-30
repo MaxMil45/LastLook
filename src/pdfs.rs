@@ -46,7 +46,12 @@ pub fn is_pdf(content: &[u8]) -> bool {
 }
 
 /// Everything found, and what went wrong when part of the file could not be read.
-pub fn inspect(content: &[u8], paths: &Matcher, emails: &Listed) -> (Vec<Hidden>, Option<Error>) {
+pub fn inspect(
+    content: &[u8],
+    paths: &Matcher,
+    emails: &Listed,
+    capture: &mut dyn FnMut(&str),
+) -> (Vec<Hidden>, Option<Error>) {
     let mut look = Look {
         paths,
         emails,
@@ -55,7 +60,7 @@ pub fn inspect(content: &[u8], paths: &Matcher, emails: &Listed) -> (Vec<Hidden>
     };
     // Also covers damaged files, and older versions of a page that are still inside.
     look.path(content);
-    let problem = look.document(content).err();
+    let problem = look.document(content, capture).err();
     (look.found, problem)
 }
 
@@ -85,7 +90,7 @@ impl Look<'_> {
         }
     }
 
-    fn document(&mut self, content: &[u8]) -> Result<()> {
+    fn document(&mut self, content: &[u8], capture: &mut dyn FnMut(&str)) -> Result<()> {
         let pdf =
             Document::load_mem_with_options(content, LoadOptions::with_max_decompressed_size(MOST))
                 .map_err(|error| match error {
@@ -132,6 +137,7 @@ impl Look<'_> {
                 .into_iter()
                 .flatten()
             {
+                capture(&text);
                 self.path(text.as_bytes());
             }
         }

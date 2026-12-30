@@ -371,7 +371,8 @@ impl Scan<'_> {
             }
         })?;
         let blobs: Vec<_> = opaque.iter().map(|(_, _, blob)| blob.as_str()).collect();
-        let (mut binary, mut large, mut text, mut inside) = (0, 0, 0, 0);
+        let mut extracted = Extracted::default();
+        let (mut binary, mut large, mut inside) = (0, 0, 0);
         self.repo.blobs(&blobs, |index, content| {
             let (commit, file, _) = &opaque[index];
             let Some(content) = content else {
@@ -379,31 +380,41 @@ impl Scan<'_> {
                 return;
             };
             if let Some(readable) = decode(content) {
-                text += 1;
+                let mut buffer = String::new();
+                extracted.append(&mut buffer, &readable);
+                if !buffer.is_empty() {
+                    extracted
+                        .entries
+                        .push((commit.clone(), file.clone(), buffer));
+                }
                 for (number, line) in (1..).zip(readable.lines()) {
                     let place = format!("{file} line {number}");
                     add_path(&paths, commit, &place, file, line.as_bytes(), report);
                     add_email(&emails, commit, &place, file, line.as_bytes(), report);
                 }
             } else {
-                match add_hidden(&paths, &emails, commit, file, content, report) {
+                match add_hidden(
+                    &paths,
+                    &emails,
+                    commit,
+                    file,
+                    content,
+                    report,
+                    &mut extracted,
+                ) {
                     Look::Inside => inside += 1,
                     Look::Failed => {}
                     Look::Outside => binary += 1,
                 }
             }
         })?;
+        extracted.check(&self.repo.top()?, report);
         if inside > 0 {
             report.checked.push("photos, PDFs and Office files");
         }
         for (n, what, how) in [
             (binary, "binary file", "searched for your username only"),
             (large, "very large file", "over 10 MB, skipped"),
-            (
-                text,
-                "UTF-16 or marked-as-binary text file",
-                "not checked for secrets",
-            ),
         ] {
             if n > 0 {
                 report
@@ -626,6 +637,55 @@ enum Look {
     Outside,
 }
 
+/// Bound extracted text across the scan, including documents with repeated pages.
+#[derive(Default)]
+struct Extracted {
+    entries: Vec<(String, String, String)>,
+    used: usize,
+    truncated: bool,
+}
+
+impl Extracted {
+    fn append(&mut self, buffer: &mut String, text: &str) {
+        let size = text.len() + 1;
+        if self.used + size > 16 * 1024 * 1024 {
+            self.truncated = true;
+            return;
+        }
+        self.used += size;
+        buffer.push_str(text);
+        buffer.push('\n');
+    }
+
+    fn check(self, top: &Path, report: &mut Report) {
+        if self.truncated {
+            report
+                .unchecked
+                .push("extracted text beyond the 16 MiB secret scan limit".into());
+        }
+        if self.entries.is_empty() {
+            return;
+        }
+        let texts: Vec<_> = self.entries.iter().map(|(_, _, t)| t.as_str()).collect();
+        match secrets::in_texts(top, &texts, secrets::LONG) {
+            Ok(leaks) => {
+                report.checked.push("secrets in extracted text");
+                for (index, mut leak) in leaks {
+                    let (commit, file, _) = &self.entries[index];
+                    leak.file.clone_from(file);
+                    leak.commit.clone_from(commit);
+                    let mut finding = secret(leak);
+                    finding.place = format!("{} (extracted text)", finding.place);
+                    report.findings.push(finding);
+                }
+            }
+            Err(why) => report
+                .unchecked
+                .push(format!("secrets in extracted text ({why})")),
+        }
+    }
+}
+
 /// Looks inside photos and documents, and searches everything else for the username.
 fn add_hidden(
     paths: &Matcher,
@@ -634,8 +694,16 @@ fn add_hidden(
     file: &str,
     content: &[u8],
     report: &mut Report,
+    extracted: &mut Extracted,
 ) -> Look {
-    let Some((found, problem)) = files::inspect(content, paths, emails) else {
+    let mut text = String::new();
+    let result = files::inspect(content, paths, emails, &mut |part| {
+        extracted.append(&mut text, part)
+    });
+    if !text.is_empty() {
+        extracted.entries.push((commit.into(), file.into(), text));
+    }
+    let Some((found, problem)) = result else {
         add_binary(paths, commit, file, content, report);
         add_email_in_binary(emails, commit, file, content, report);
         return Look::Outside;
@@ -697,6 +765,10 @@ pub fn files(given: &[PathBuf], personal: &Personal) -> Result<(usize, Report)> 
         })
         .collect();
     let (mut looked, mut others) = (0, 0);
+    // Batch decoded files to avoid starting a scanner per path. Bound extra memory.
+    let mut extracted = Extracted::default();
+    let mut batch: Vec<(String, String)> = Vec::new();
+    let mut remaining = 16 * 1024 * 1024;
     let emails = Listed::new(personal)?;
     let mut names = Named::new(personal)?;
     while let Some((file, sent, named)) = left.pop() {
@@ -744,9 +816,25 @@ pub fn files(given: &[PathBuf], personal: &Personal) -> Result<(usize, Report)> 
                 add_path(&paths, "", &place, "", line, &mut report);
                 add_email(&emails, "", &place, &name, line, &mut report);
             }
+            if text.len() > remaining {
+                report.unchecked.push(format!(
+                    "{name} (text secret scan exceeds 16 MiB batch limit)"
+                ));
+            } else if !text.is_empty() {
+                remaining -= text.len();
+                batch.push((name, text));
+            }
             continue;
         }
-        match add_hidden(&paths, &emails, "", &name, &content, &mut report) {
+        match add_hidden(
+            &paths,
+            &emails,
+            "",
+            &name,
+            &content,
+            &mut report,
+            &mut extracted,
+        ) {
             Look::Inside => looked += 1,
             Look::Failed => {}
             Look::Outside if named => {
@@ -755,6 +843,22 @@ pub fn files(given: &[PathBuf], personal: &Personal) -> Result<(usize, Report)> 
                 ));
             }
             Look::Outside => others += 1,
+        }
+    }
+    extracted.check(Path::new("."), &mut report);
+    if !batch.is_empty() {
+        let texts: Vec<_> = batch.iter().map(|(_, text)| text.as_str()).collect();
+        match secrets::in_texts(Path::new("."), &texts, secrets::LONG) {
+            Ok(leaks) => {
+                report.checked.push("secrets in text files");
+                for (index, mut leak) in leaks {
+                    leak.file.clone_from(&batch[index].0);
+                    report.findings.push(secret(leak));
+                }
+            }
+            Err(why) => report
+                .unchecked
+                .push(format!("secrets in text files ({why})")),
         }
     }
     report.incomplete = !report.unchecked.is_empty();

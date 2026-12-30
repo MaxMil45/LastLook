@@ -155,6 +155,87 @@ fn marked(kind: &str, words: &str) -> Vec<u8> {
     }))
 }
 
+#[test]
+fn file_scan_maps_utf16_secrets_to_the_right_line_without_echoing_them() {
+    let desk = Desk::new();
+    desk.put("plain.txt", b"ordinary text");
+    let marker = format!("ghp_{}", "abcdefghij12345678".repeat(2));
+    let text = format!("\u{feff}heading\nkey = {marker}\n");
+    let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    desk.put("wide.txt", &bytes);
+    let (_, output) = desk.run("file", desk.0.path());
+    assert!(!output.contains(&marker));
+    if !output.contains("gitleaks is not installed") {
+        assert!(output.contains("wide.txt line 2"), "{output}");
+        assert!(output.contains("Possible secret"), "{output}");
+    }
+}
+
+#[test]
+fn decoded_page_and_office_text_are_checked_without_echoing_matches() {
+    let desk = Desk::new();
+    let marker = format!("ghp_{}", "abcdefghij12345678".repeat(2));
+    let doc = word(&format!("<w:r><w:t>key = {marker}</w:t></w:r>"));
+    let page = format!("BT /F1 9 Tf (key = {marker}) Tj ET");
+    let pdf_bytes = saved(pdf(page.as_bytes(), |_, _| {}));
+    for (name, bytes) in [("demo.docx", doc), ("demo.pdf", pdf_bytes)] {
+        let (_, output) = desk.run("file", &desk.put(name, &bytes));
+        assert!(!output.contains(&marker));
+        if !output.contains("gitleaks is not installed") {
+            assert!(output.contains("Possible secret"), "{name}: {output}");
+            assert!(output.contains("extracted text"));
+        }
+    }
+}
+
+#[test]
+fn formatting_does_not_split_secrets_but_paragraphs_do() {
+    let desk = Desk::new();
+    let marker = format!("ghp_{}", "abcdefghij12345678".repeat(2));
+    let (left, right) = marker.split_at(15);
+    for (index, separator) in ["", "<w:tab/>", "</w:p><w:p>"].iter().enumerate() {
+        let doc = word(&format!(
+            "<w:r><w:t>{left}</w:t></w:r>{separator}<w:r><w:rPr><w:b/></w:rPr><w:t>{right}</w:t></w:r>"
+        ));
+        let (_, result) = desk.run("file", &desk.put("runs.docx", &doc));
+        assert!(!result.contains(&marker));
+        if !result.contains("gitleaks is not installed") {
+            assert_eq!(result.contains("Possible secret"), index == 0, "{result}");
+        }
+    }
+}
+
+#[test]
+fn empty_and_malformed_office_containers_report_explicit_errors_without_echoing_markers() {
+    let desk = Desk::new();
+    let marker = format!("ghp_{}", "abcdefghij12345678".repeat(2));
+
+    let empty_doc = office(&[]);
+    let (_, empty_out) = desk.run("file", &desk.put("empty.docx", &empty_doc));
+    assert!(!empty_out.contains("Possible secret"), "{empty_out}");
+    assert!(!empty_out.contains(&marker), "{empty_out}");
+
+    let corrupt = [b"PK\x03\x04not-a-valid-zip-".as_slice(), marker.as_bytes()].concat();
+    let (_, corrupt_out) = desk.run("file", &desk.put("corrupt.docx", &corrupt));
+    assert!(!corrupt_out.contains(&marker), "{corrupt_out}");
+
+    let broken_xml = office(&[(
+        "word/document.xml",
+        format!("<w:document><w:body><w:t>{marker}").as_bytes(),
+    )]);
+    let (ok, broken_out) = desk.run("file", &desk.put("broken.docx", &broken_xml));
+    assert!(!ok, "{broken_out}");
+    assert!(!broken_out.contains(&marker), "{broken_out}");
+    assert!(
+        broken_out.contains("Possible secret")
+            || broken_out.to_lowercase().contains("could not be read")
+            || broken_out.to_lowercase().contains("damaged")
+            || broken_out.to_lowercase().contains("couldn't")
+            || broken_out.to_lowercase().contains("not checked"),
+        "{broken_out}"
+    );
+}
+
 struct Desk(TempDir);
 
 impl Desk {

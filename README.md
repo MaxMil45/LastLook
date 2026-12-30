@@ -151,7 +151,13 @@ With `require`, credits are welcome and you get a reminder when none of the new 
 - In a PDF, it cannot tell that a black box covers text that is still there, or read words in a scanned
   page. Earlier versions saved inside the file are only searched for your username, and only where they are
   not compressed. It does not open attached files, but tells you they are there.
-- Secrets are not looked for inside photos, PDFs and Office files.
+- `lastlook file` checks text, including UTF-16 with a byte order mark, using local
+  gitleaks. It reports skipped files beyond a 16 MiB decoded text budget per invocation.
+- File scans and normal pushes also check readable Office XML text and extracted
+  PDF page text, with a separate 16 MiB limit across extracted content. On pushes,
+  UTF-16 files with a byte order mark share that budget. Line numbers for
+  extracted text refer to the scan input. Adjacent Office text runs are joined within a paragraph.
+  Images and older PDF revisions can still hide secrets.
 
 ## How well it works on our test set
 

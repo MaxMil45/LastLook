@@ -26,7 +26,12 @@ pub fn is_document(content: &[u8]) -> bool {
         })
 }
 
-pub fn inspect(content: &[u8], paths: &Matcher, emails: &Listed) -> Result<Vec<Hidden>> {
+pub fn inspect(
+    content: &[u8],
+    paths: &Matcher,
+    emails: &Listed,
+    capture: &mut dyn FnMut(&str),
+) -> Result<Vec<Hidden>> {
     let mut zip = ZipArchive::new(Cursor::new(content)).context("it is damaged")?;
     let mut found: Vec<Hidden> = vec![];
     let mut add = |what, weight| {
@@ -66,7 +71,7 @@ pub fn inspect(content: &[u8], paths: &Matcher, emails: &Listed) -> Result<Vec<H
         if emails.find(xml.as_bytes()) {
             add(email::FOUND, emails.weight);
         }
-        let seen = read(&xml, &name)?;
+        let seen = read(&xml, &name, capture)?;
         for (present, what, weight) in [
             (seen.changes, "Tracked changes", Weight::Stops),
             (seen.comments, "Comments", Weight::Stops),
@@ -110,7 +115,7 @@ fn attribute(tag: &BytesStart, name: &str) -> Option<String> {
         .map(|a| a.value.into_owned())
 }
 
-fn read(xml: &str, name: &str) -> Result<Seen> {
+fn read(xml: &str, name: &str, capture: &mut dyn FnMut(&str)) -> Result<Seen> {
     let mut seen = Seen::default();
     let word = name.starts_with("word/");
     let comments = name.to_lowercase().contains("comments");
@@ -119,6 +124,14 @@ fn read(xml: &str, name: &str) -> Result<Seen> {
     let mut inside: Vec<String> = vec![];
     // PowerPoint puts the slide number on every notes page, as a field.
     let mut field: usize = 0;
+    // A style change may split a single word across adjacent runs.
+    let mut joined = String::new();
+    let flush = |joined: &mut String, capture: &mut dyn FnMut(&str)| {
+        if !joined.is_empty() {
+            capture(joined);
+            joined.clear();
+        }
+    };
     let mut reader = Reader::from_str(xml);
     loop {
         let event = reader
@@ -133,14 +146,21 @@ fn read(xml: &str, name: &str) -> Result<Seen> {
                         seen.hidden_text |= runs.pop().is_some_and(|r| r.hidden && r.text);
                     }
                     "fld" => field = field.saturating_sub(1),
+                    "p" | "si" | "is" | "c" | "tc" => flush(&mut joined, capture),
                     _ => {}
                 }
                 inside.pop();
                 continue;
             }
             Event::Text(text) => {
+                let within = inside.last().map(String::as_str).unwrap_or_default();
+                if within == "t" {
+                    joined.push_str(text.as_ref());
+                } else if !text.trim().is_empty() {
+                    flush(&mut joined, capture);
+                    capture(text.as_ref());
+                }
                 if !text.trim().is_empty() {
-                    let within = inside.last().map(String::as_str).unwrap_or_default();
                     match within {
                         "t" if word => runs.last_mut().into_iter().for_each(|r| r.text = true),
                         "t" if notes && field == 0 => seen.notes = true,
@@ -152,7 +172,10 @@ fn read(xml: &str, name: &str) -> Result<Seen> {
                 }
                 continue;
             }
-            Event::Eof => return Ok(seen),
+            Event::Eof => {
+                flush(&mut joined, capture);
+                return Ok(seen);
+            }
             _ => continue,
         };
         match tag.local_name().as_ref() {
@@ -163,6 +186,7 @@ fn read(xml: &str, name: &str) -> Result<Seen> {
                 seen.changes = true;
             }
             "comment" | "cm" | "threadedComment" if comments => seen.comments = true,
+            "tab" | "br" | "cr" => flush(&mut joined, capture),
             "r" if word && !empty => runs.push(Run::default()),
             "vanish" if word => {
                 let off =
