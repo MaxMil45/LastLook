@@ -2488,14 +2488,14 @@ fn labelled_evaluation_set() {
         assert!(ids.insert(c.id), "duplicate case id: {}", c.id);
     }
 
-    // Run on 2 threads to stay well under 2 minutes locally.
-    let mid = cases.len().div_ceil(2);
-    let (left, right) = cases.split_at(mid);
+    // One thread for each core, each with its own repositories. Neighbouring cases cost about the same, so deal
+    // them out in turn.
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
     let eval_slice =
-        |slice: &[Case]| -> Vec<(&'static str, Kind, Score, &'static str, bool, String)> {
+        |first: usize| -> Vec<(&'static str, Kind, Score, &'static str, bool, String)> {
             let mut envs: Vec<(&'static str, Env)> = Vec::new();
-            let mut results = Vec::with_capacity(slice.len());
-            for case in slice {
+            let mut results = Vec::new();
+            for case in cases.iter().skip(first).step_by(threads) {
                 if case.kind == Kind::Secrets && !gitleaks {
                     continue;
                 }
@@ -2546,10 +2546,15 @@ fn labelled_evaluation_set() {
             results
         };
 
-    let (r_left, r_right) = std::thread::scope(|s| {
-        let h1 = s.spawn(|| eval_slice(left));
-        let h2 = s.spawn(|| eval_slice(right));
-        (h1.join().unwrap(), h2.join().unwrap())
+    let evaluated: Vec<_> = std::thread::scope(|s| {
+        let eval_slice = &eval_slice;
+        let running: Vec<_> = (0..threads)
+            .map(|first| s.spawn(move || eval_slice(first)))
+            .collect();
+        running
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap())
+            .collect()
     });
 
     #[derive(Default)]
@@ -2583,7 +2588,7 @@ fn labelled_evaluation_set() {
 
     let mut wrong: Vec<(&'static str, Kind, Score, &'static str, String)> = Vec::new();
     let mut leaks: Vec<&'static str> = Vec::new();
-    for (id, kind, score, place, leaked, detail) in r_left.into_iter().chain(r_right) {
+    for (id, kind, score, place, leaked, detail) in evaluated {
         if leaked {
             leaks.push(id);
         }

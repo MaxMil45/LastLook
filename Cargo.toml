@@ -28,8 +28,10 @@ rustix = { version = "1", features = ["process"] }
 [profile.dev]
 debug = "line-tables-only"
 
+# The tests read many zip, PDF and picture files, which is slow without this.
 [profile.dev.package."*"]
 debug = false
+opt-level = 1
 
 [profile.release]
 lto = "thin"
