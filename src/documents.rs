@@ -6,7 +6,7 @@ use crate::{
     paths::{Hit, Matcher},
     photos,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use quick_xml::{
     Reader,
     events::{BytesStart, Event},
@@ -174,6 +174,8 @@ fn read(xml: &str, name: &str, capture: &mut dyn FnMut(&str)) -> Result<Seen> {
             }
             Event::Eof => {
                 flush(&mut joined, capture);
+                // The reader does not mind tags that never close, but part of the text is missing.
+                ensure!(inside.is_empty(), "it is damaged");
                 return Ok(seen);
             }
             _ => continue,

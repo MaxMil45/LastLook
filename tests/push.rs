@@ -942,8 +942,10 @@ fn made_up_key() -> String {
 /// Without gitleaks there is nothing to look with, and the report must say so.
 fn no_scanner(text: &str) -> bool {
     // A push of only a tag has no files to look in, so it names just the messages.
-    let missing = text.contains("NOT checked: secrets (gitleaks is not installed)")
-        || text.contains("NOT checked: secrets in messages (gitleaks is not installed)");
+    // Other things may be listed before it, such as text taken out of documents.
+    let missing = text.contains("NOT checked: ")
+        && (text.contains("secrets (gitleaks is not installed)")
+            || text.contains("secrets in messages (gitleaks is not installed)"));
     if missing {
         assert!(std::env::var("LASTLOOK_TEST_GITLEAKS").is_err(), "{text}");
     }
