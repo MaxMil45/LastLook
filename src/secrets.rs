@@ -93,9 +93,12 @@ fn scanner(program: &Path, top: &Path, source: &str) -> Command {
     command
 }
 
+/// Gitleaks is optional, so a scan without it says so but does not fail.
+pub const MISSING: &str = "gitleaks is not installed";
+
 fn start_error(e: io::Error) -> String {
     match e.kind() {
-        io::ErrorKind::NotFound => "gitleaks is not installed".into(),
+        io::ErrorKind::NotFound => MISSING.into(),
         _ => "gitleaks did not start".into(),
     }
 }

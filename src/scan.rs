@@ -861,7 +861,10 @@ pub fn files(given: &[PathBuf], personal: &Personal) -> Result<(usize, Report)> 
                 .push(format!("secrets in text files ({why})")),
         }
     }
-    report.incomplete = !report.unchecked.is_empty();
+    report.incomplete = report
+        .unchecked
+        .iter()
+        .any(|what| !what.contains(secrets::MISSING));
     if others > 0 {
         report.unchecked.push(
             crate::report::count(others, "other file") + " (not a photo, PDF, Office file or text)",
